@@ -1,0 +1,52 @@
+services:
+  # Builds the prebuilt sandbox image so agents start in <5 seconds
+  sandbox-image:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    image: coding-harness-sandbox:latest
+    command: ["echo", "Sandbox image ready"]
+    restart: "no"
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - MAX_CONCURRENT_AGENTS=${MAX_CONCURRENT_AGENTS:-5}
+      - SANDBOX_DRIVER=${SANDBOX_DRIVER:-docker}
+      - SANDBOX_IMAGE=coding-harness-sandbox:latest
+      - LLM_PROVIDER=${LLM_PROVIDER:-demo}
+      - CACHE_DIR=/data/cache
+      - WORKSPACE_ROOT=${PWD}/.harness_workspaces
+      - DB_PATH=/data/harness.db
+      - SAMPLE_REPO_PATH=/app/sample_repo
+    volumes:
+      # Mount Docker socket so the orchestrator can spawn isolated sibling sandbox containers
+      - /var/run/docker.sock:/var/run/docker.sock
+      - harness_data:/data
+      - ${PWD}/.harness_workspaces:${PWD}/.harness_workspaces
+      - ./sample_repo:/app/sample_repo:ro
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "5173:5173"
+    environment:
+      - VITE_API_BASE=${VITE_API_BASE:-http://localhost:8000}
+    depends_on:
+      - backend
+
+volumes:
+  harness_data:

@@ -1,0 +1,26 @@
+# Environment & secrets
+.env
+.env.local
+
+# Harness runtime artifacts
+.harness_cache/
+.harness_workspaces/
+.harness_data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+*.log
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
