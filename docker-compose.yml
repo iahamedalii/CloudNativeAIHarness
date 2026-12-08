@@ -23,14 +23,14 @@ services:
       - SANDBOX_IMAGE=coding-harness-sandbox:latest
       - LLM_PROVIDER=${LLM_PROVIDER:-demo}
       - CACHE_DIR=/data/cache
-      - WORKSPACE_ROOT=${PWD}/.harness_workspaces
+      - WORKSPACE_ROOT=/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces
       - DB_PATH=/data/harness.db
       - SAMPLE_REPO_PATH=/app/sample_repo
     volumes:
       # Mount Docker socket so the orchestrator can spawn isolated sibling sandbox containers
       - /var/run/docker.sock:/var/run/docker.sock
       - harness_data:/data
-      - ${PWD}/.harness_workspaces:${PWD}/.harness_workspaces
+      - /home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces:/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces
       - ./sample_repo:/app/sample_repo:ro
     depends_on:
       sandbox-image:

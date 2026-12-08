@@ -17,7 +17,10 @@ export const MetricsBar: React.FC<Props> = ({ metrics }) => {
     },
     {
       label: "Avg Startup Time",
-      value: metrics && metrics.avg_startup_ms > 0 ? `${(metrics.avg_startup_ms / 1000).toFixed(2)}s` : "—",
+      value:
+        metrics && metrics.avg_startup_ms > 0
+          ? `${(metrics.avg_startup_ms / 1000).toFixed(2)}s`
+          : "—",
       sub: metrics ? `${metrics.under_5s_rate}% under 5s SLA` : "target < 5.0s",
       icon: Zap,
       accent: "text-emerald-400",
@@ -30,9 +33,11 @@ export const MetricsBar: React.FC<Props> = ({ metrics }) => {
       accent: "text-violet-400",
     },
     {
-      label: "Completed / Failed",
-      value: metrics ? `${metrics.completed_runs} / ${metrics.failed_runs}` : "—",
-      sub: metrics ? `${metrics.total_runs} total runs` : "",
+      label: "Approved / Pending",
+      value: metrics
+        ? `${metrics.completed_runs} / ${metrics.awaiting_approval_runs}`
+        : "—",
+      sub: metrics ? `${metrics.failed_runs} failed • ${metrics.total_runs} total` : "",
       icon: CheckCircle2,
       accent: "text-amber-400",
     },

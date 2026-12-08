@@ -1,4 +1,4 @@
-"""Pydantic domain models for runs, tasks, metrics, and streaming events."""
+"""Pydantic domain models for runs, 4 specialized agent roles, tool audit logs, and SSE events."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ def utc_now_iso() -> str:
 class RunStatus(str, Enum):
     QUEUED = "queued"
     RUNNING = "running"
+    AWAITING_APPROVAL = "awaiting_approval"
     COMPLETED = "completed"
+    REJECTED = "rejected"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
@@ -28,9 +30,19 @@ class AgentPhase(str, Enum):
     CODING = "CODING"
     TESTING = "TESTING"
     SELF_HEALING = "SELF_HEALING"
+    REVIEWING = "REVIEWING"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
     PATCH_DELIVERY = "PATCH_DELIVERY"
     DONE = "DONE"
+    REJECTED = "REJECTED"
     FAILED = "FAILED"
+
+
+class AgentRole(str, Enum):
+    REPOSITORY_ANALYST = "REPOSITORY_ANALYST"
+    CODING_AGENT = "CODING_AGENT"
+    TESTING_AGENT = "TESTING_AGENT"
+    REVIEW_AGENT = "REVIEW_AGENT"
 
 
 class EventType(str, Enum):
@@ -40,6 +52,8 @@ class EventType(str, Enum):
     REASONING = "reasoning"
     TERMINAL = "terminal"
     DIFF = "diff"
+    REVIEW = "review"
+    TOOL_AUDIT = "tool_audit"
 
 
 class TaskCreateRequest(BaseModel):
@@ -55,18 +69,39 @@ class TaskCreateRequest(BaseModel):
     )
     branch: str = Field(default="main", description="Target branch to check out")
     max_iterations: Optional[int] = Field(default=None, ge=1, le=6)
+    require_approval: bool = Field(
+        default=True,
+        description="Pause in AWAITING_APPROVAL after Review Agent so the user approves before final delivery",
+    )
 
 
 class BatchCreateRequest(BaseModel):
     tasks: list[TaskCreateRequest] = Field(..., description="List of 1-20 tasks to execute concurrently")
 
 
-class StartupMetrics(BaseModel):
-    driver: str
-    cache_hit: bool
-    repo_prepare_ms: float
-    sandbox_boot_ms: float
-    total_startup_ms: float
+class RejectRequest(BaseModel):
+    reason: str = Field(default="Rejected by user during review.")
+
+
+class ToolAuditRecord(BaseModel):
+    id: str
+    run_id: str
+    role: AgentRole
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    allowed: bool = True
+    ok: bool = True
+    duration_ms: float = 0.0
+    summary: str = ""
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class ReviewReport(BaseModel):
+    status: str = "ACCEPTED"  # ACCEPTED | NEEDS_REVISION
+    summary: str = ""
+    findings: list[str] = Field(default_factory=list)
+    security_notes: list[str] = Field(default_factory=list)
+    recommendation: str = "Ready for user approval."
 
 
 class StreamEvent(BaseModel):
@@ -97,6 +132,7 @@ class AgentRun(BaseModel):
     phase: AgentPhase = AgentPhase.QUEUED
     iteration: int = 0
     max_iterations: int = 3
+    require_approval: bool = True
     sandbox_driver: str = ""
     sandbox_id: str = ""
     cache_hit: Optional[bool] = None
@@ -106,6 +142,16 @@ class AgentRun(BaseModel):
     files_changed: int = 0
     lines_added: int = 0
     lines_removed: int = 0
+    review_status: str = ""
+    review_report: Optional[ReviewReport] = None
+    role_states: dict[str, str] = Field(
+        default_factory=lambda: {
+            "REPOSITORY_ANALYST": "pending",
+            "CODING_AGENT": "pending",
+            "TESTING_AGENT": "pending",
+            "REVIEW_AGENT": "pending",
+        }
+    )
     error: Optional[str] = None
     created_at: str = Field(default_factory=utc_now_iso)
     started_at: Optional[str] = None
@@ -116,6 +162,7 @@ class HarnessMetrics(BaseModel):
     max_concurrent_agents: int
     active_agents: int
     queued_tasks: int
+    awaiting_approval_runs: int
     completed_runs: int
     failed_runs: int
     total_runs: int

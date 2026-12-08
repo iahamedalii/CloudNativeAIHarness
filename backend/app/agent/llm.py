@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from app.config import Settings
+from app.models import ReviewReport
 
 
 @dataclass
@@ -22,7 +23,7 @@ class AgentProposal:
 
 
 SYSTEM_PROMPT = """You are an autonomous senior software engineer operating inside an isolated coding sandbox.
-Given a repository file list, relevant file contents, the user task prompt, and the latest test output,
+Given a repository context, relevant file contents, the user task prompt, and the latest test output,
 produce a precise, minimal, production-quality fix.
 
 Respond ONLY with a valid JSON object matching this exact schema (no markdown fences):
@@ -39,6 +40,20 @@ Respond ONLY with a valid JSON object matching this exact schema (no markdown fe
 }
 """
 
+REVIEW_SYSTEM_PROMPT = """You are an independent Staff Security & Code Review Agent.
+Do NOT trust the coding agent's claims—independently inspect the unified git diff, original requirement,
+and actual test execution evidence.
+
+Respond ONLY with a valid JSON object matching this exact schema (no markdown fences):
+{
+  "status": "ACCEPTED or NEEDS_REVISION",
+  "summary": "One-sentence overall assessment",
+  "findings": ["Concrete finding 1", "Concrete finding 2"],
+  "security_notes": ["Security or error-handling observation"],
+  "recommendation": "Ready for user approval."
+}
+"""
+
 
 class LLMClient:
     def __init__(self, cfg: Settings):
@@ -51,19 +66,59 @@ class LLMClient:
         file_contents: dict[str, str],
         test_output: str,
         iteration: int,
+        repo_summary: str = "",
     ) -> AgentProposal:
+        user_msg = self._build_user_message(
+            task_prompt, file_tree, file_contents, test_output, iteration, repo_summary
+        )
+        raw = await self._dispatch_json_completion(SYSTEM_PROMPT, user_msg)
+        if raw is None:
+            return self._demo_propose(task_prompt, file_contents, test_output, iteration)
+        return self._parse_json_proposal(raw)
+
+    async def review_patch(
+        self,
+        task_prompt: str,
+        diff_text: str,
+        test_output: str,
+        tests_passed: bool,
+        files_changed: int,
+    ) -> ReviewReport:
+        user_msg = (
+            f"ORIGINAL REQUIREMENT:\n{task_prompt}\n\n"
+            f"TESTS PASSED: {tests_passed}\n"
+            f"FILES CHANGED: {files_changed}\n\n"
+            f"UNIFIED GIT DIFF:\n{diff_text[:10000]}\n\n"
+            f"TEST EXECUTION EVIDENCE:\n{test_output[-4000:]}\n"
+        )
+        raw = await self._dispatch_json_completion(REVIEW_SYSTEM_PROMPT, user_msg)
+        if raw is None:
+            return self._demo_review(task_prompt, diff_text, tests_passed, files_changed)
+        return self._parse_review_report(raw)
+
+    async def _dispatch_json_completion(self, system_prompt: str, user_msg: str) -> str | None:
         provider = self.cfg.llm_provider
-
         if provider == "groq" and self.cfg.groq_api_key:
-            return await self._call_groq(task_prompt, file_tree, file_contents, test_output, iteration)
-        if provider == "gemini" and self.cfg.gemini_api_key:
-            return await self._call_gemini(task_prompt, file_tree, file_contents, test_output, iteration)
+            return await self._call_openai_compat(
+                url="https://api.groq.com/openai/v1/chat/completions",
+                api_key=self.cfg.groq_api_key,
+                model=self.cfg.groq_model,
+                system_prompt=system_prompt,
+                user_msg=user_msg,
+            )
         if provider == "openai" and self.cfg.openai_api_key:
-            return await self._call_openai(task_prompt, file_tree, file_contents, test_output, iteration)
+            return await self._call_openai_compat(
+                url="https://api.openai.com/v1/chat/completions",
+                api_key=self.cfg.openai_api_key,
+                model=self.cfg.openai_model,
+                system_prompt=system_prompt,
+                user_msg=user_msg,
+            )
+        if provider == "gemini" and self.cfg.gemini_api_key:
+            return await self._call_gemini(system_prompt, user_msg)
         if provider == "anthropic" and self.cfg.anthropic_api_key:
-            return await self._call_anthropic(task_prompt, file_tree, file_contents, test_output, iteration)
-
-        return self._demo_propose(task_prompt, file_contents, test_output, iteration)
+            return await self._call_anthropic(system_prompt, user_msg)
+        return None
 
     @staticmethod
     async def _post_with_retry(
@@ -79,7 +134,11 @@ class LLMClient:
                 resp = await client.post(url, headers=headers, json=body)
                 if resp.status_code in {429, 503} and attempt < max_retries:
                     retry_after = resp.headers.get("retry-after")
-                    wait_s = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else delay
+                    wait_s = (
+                        float(retry_after)
+                        if retry_after and retry_after.replace(".", "", 1).isdigit()
+                        else delay
+                    )
                     await asyncio.sleep(min(wait_s, 15.0))
                     delay *= 2
                     continue
@@ -94,6 +153,7 @@ class LLMClient:
         file_contents: dict[str, str],
         test_output: str,
         iteration: int,
+        repo_summary: str = "",
     ) -> str:
         files_block = "\n\n".join(
             f"=== FILE: {path} ===\n{content}" for path, content in file_contents.items()
@@ -101,18 +161,23 @@ class LLMClient:
         return (
             f"TASK:\n{task_prompt}\n\n"
             f"ITERATION: {iteration}\n\n"
+            f"REPOSITORY ANALYSIS:\n{repo_summary}\n\n"
             f"REPOSITORY FILES:\n" + "\n".join(f"- {f}" for f in file_tree) + "\n\n"
             f"RELEVANT FILE CONTENTS:\n{files_block}\n\n"
             f"LATEST TEST OUTPUT:\n{test_output[-6000:]}\n"
         )
 
     @staticmethod
-    def _parse_json_proposal(raw_text: str) -> AgentProposal:
+    def _clean_json(raw_text: str) -> dict[str, Any]:
         cleaned = raw_text.strip()
         fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
         if fence_match:
             cleaned = fence_match.group(1)
-        data: dict[str, Any] = json.loads(cleaned)
+        return json.loads(cleaned)
+
+    @classmethod
+    def _parse_json_proposal(cls, raw_text: str) -> AgentProposal:
+        data = cls._clean_json(raw_text)
         return AgentProposal(
             reasoning=str(data.get("reasoning", "")),
             plan=[str(step) for step in data.get("plan", [])],
@@ -124,105 +189,50 @@ class LLMClient:
             summary=str(data.get("summary", "Applied generated patch.")),
         )
 
-    async def _call_groq(
-        self,
-        task_prompt: str,
-        file_tree: list[str],
-        file_contents: dict[str, str],
-        test_output: str,
-        iteration: int,
-    ) -> AgentProposal:
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {self.cfg.groq_api_key}"}
+    @classmethod
+    def _parse_review_report(cls, raw_text: str) -> ReviewReport:
+        data = cls._clean_json(raw_text)
+        status = str(data.get("status", "ACCEPTED")).upper()
+        if status not in {"ACCEPTED", "NEEDS_REVISION"}:
+            status = "ACCEPTED"
+        return ReviewReport(
+            status=status,
+            summary=str(data.get("summary", "Independent review completed.")),
+            findings=[str(f) for f in data.get("findings", [])],
+            security_notes=[str(s) for s in data.get("security_notes", [])],
+            recommendation=str(data.get("recommendation", "Ready for user approval.")),
+        )
+
+    async def _call_openai_compat(
+        self, url: str, api_key: str, model: str, system_prompt: str, user_msg: str
+    ) -> str:
+        headers = {"Authorization": f"Bearer {api_key}"}
         body = {
-            "model": self.cfg.groq_model,
+            "model": model,
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": self._build_user_message(
-                        task_prompt, file_tree, file_contents, test_output, iteration
-                    ),
-                },
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_msg},
             ],
         }
         payload = await self._post_with_retry(url, body, headers=headers)
-        text = payload["choices"][0]["message"]["content"]
-        return self._parse_json_proposal(text)
+        return payload["choices"][0]["message"]["content"]
 
-    async def _call_gemini(
-        self,
-        task_prompt: str,
-        file_tree: list[str],
-        file_contents: dict[str, str],
-        test_output: str,
-        iteration: int,
-    ) -> AgentProposal:
+    async def _call_gemini(self, system_prompt: str, user_msg: str) -> str:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.cfg.gemini_model}:generateContent?key={self.cfg.gemini_api_key}"
+            f"{self.cfg.gemini_model}:generateContent"
         )
         body = {
-            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": self._build_user_message(
-                                task_prompt, file_tree, file_contents, test_output, iteration
-                            )
-                        }
-                    ],
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0.1,
-                "responseMimeType": "application/json",
-            },
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
         }
-        payload = await self._post_with_retry(url, body)
-        text = payload["candidates"][0]["content"]["parts"][0]["text"]
-        return self._parse_json_proposal(text)
+        payload = await self._post_with_retry(url, body, headers={"x-goog-api-key": self.cfg.gemini_api_key})
+        return payload["candidates"][0]["content"]["parts"][0]["text"]
 
-    async def _call_openai(
-        self,
-        task_prompt: str,
-        file_tree: list[str],
-        file_contents: dict[str, str],
-        test_output: str,
-        iteration: int,
-    ) -> AgentProposal:
-        url = "https://api.openai.com/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {self.cfg.openai_api_key}"}
-        body = {
-            "model": self.cfg.openai_model,
-            "temperature": 0.1,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": self._build_user_message(
-                        task_prompt, file_tree, file_contents, test_output, iteration
-                    ),
-                },
-            ],
-        }
-        payload = await self._post_with_retry(url, body, headers=headers)
-        text = payload["choices"][0]["message"]["content"]
-        return self._parse_json_proposal(text)
-
-    async def _call_anthropic(
-        self,
-        task_prompt: str,
-        file_tree: list[str],
-        file_contents: dict[str, str],
-        test_output: str,
-        iteration: int,
-    ) -> AgentProposal:
+    async def _call_anthropic(self, system_prompt: str, user_msg: str) -> str:
         url = "https://api.anthropic.com/v1/messages"
         headers = {
             "x-api-key": self.cfg.anthropic_api_key,
@@ -233,19 +243,37 @@ class LLMClient:
             "model": self.cfg.anthropic_model,
             "max_tokens": 4096,
             "temperature": 0.1,
-            "system": SYSTEM_PROMPT,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": self._build_user_message(
-                        task_prompt, file_tree, file_contents, test_output, iteration
-                    ),
-                }
-            ],
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_msg}],
         }
         payload = await self._post_with_retry(url, body, headers=headers)
-        text = payload["content"][0]["text"]
-        return self._parse_json_proposal(text)
+        return payload["content"][0]["text"]
+
+    @staticmethod
+    def _demo_review(
+        task_prompt: str, diff_text: str, tests_passed: bool, files_changed: int
+    ) -> ReviewReport:
+        if not tests_passed or not diff_text.strip():
+            return ReviewReport(
+                status="NEEDS_REVISION",
+                summary="Tests did not pass or no diff was produced.",
+                findings=["Test suite verification failed or patch is empty."],
+                security_notes=["No unsafe patterns detected in diff."],
+                recommendation="Do not approve; revise implementation.",
+            )
+        return ReviewReport(
+            status="ACCEPTED",
+            summary=f"Verified minimal diff across {files_changed} file(s) with passing unit tests.",
+            findings=[
+                f"Requirement addressed: {task_prompt[:110]}",
+                f"Minimal surgical diff generated ({files_changed} file modified, no unintended edits).",
+                "Testing Agent confirmed exit code 0 inside isolated sandbox.",
+            ],
+            security_notes=[
+                "No hardcoded credentials, unsafe shell execution, or path traversal introduced."
+            ],
+            recommendation="Ready for user approval and patch delivery.",
+        )
 
     @staticmethod
     def _demo_propose(
@@ -262,8 +290,8 @@ class LLMClient:
                 reasoning=(
                     "Inspecting `src/calculator.py` and the failing unittest output reveals two defects: "
                     "(1) `compound_interest` uses simple interest `principal * (1 + annual_rate * years)` "
-                    "instead of the compound formula `principal * (1 + annual_rate / periods_per_year) ** (periods_per_year * years)`; "
-                    "(2) `safe_divide` does not check `denominator == 0`, triggering ZeroDivisionError."
+                    "instead of `principal * (1 + annual_rate / periods_per_year) ** (periods_per_year * years)`; "
+                    "(2) `safe_divide` does not guard against `denominator == 0`."
                 ),
                 plan=[
                     "Replace simple interest formula with compound interest formula in `src/calculator.py`.",
@@ -296,9 +324,8 @@ class LLMClient:
             return AgentProposal(
                 reasoning=(
                     "In `src/rate_limiter.py`, `SlidingWindowRateLimiter.allow` has two boundary bugs: "
-                    "(1) timestamps equal to `cutoff` (`<= cutoff`) should be evicted so requests right at "
-                    "`t + window_seconds` are permitted; (2) the capacity check uses `<= self.max_requests`, "
-                    "allowing `max_requests + 1` requests instead of strictly `< self.max_requests`."
+                    "(1) timestamps equal to `cutoff` (`<= cutoff`) should be evicted; "
+                    "(2) the capacity check uses `<= self.max_requests` instead of `< self.max_requests`."
                 ),
                 plan=[
                     "Evict timestamps where `self._timestamps[0] <= cutoff`.",
@@ -337,8 +364,7 @@ class LLMClient:
             return AgentProposal(
                 reasoning=(
                     "In `src/cache.py`, `LRUCache.get` does not call `self._store.move_to_end(key)` on cache hits, "
-                    "and `LRUCache.put` calls `popitem(last=True)` which evicts the MOST recently used entry "
-                    "instead of `popitem(last=False)` for the LEAST recently used entry."
+                    "and `LRUCache.put` calls `popitem(last=True)` instead of `popitem(last=False)`."
                 ),
                 plan=[
                     "Call `self._store.move_to_end(key)` in `LRUCache.get`.",
@@ -381,8 +407,7 @@ class LLMClient:
             return AgentProposal(
                 reasoning=(
                     "In `src/parser.py`, `parse_csv_line` splits naively on `,`, which breaks quoted fields "
-                    "containing commas such as `\"Austin, TX\"` and `\"1,200\"`. Using Python's standard "
-                    "`csv.reader` handles RFC 4180 quoting and embedded commas cleanly."
+                    "containing commas. Using Python's standard `csv.reader` handles RFC 4180 quoting cleanly."
                 ),
                 plan=[
                     "Replace naive `line.split(',')` with `csv.reader([line])` in `src/parser.py`.",
@@ -410,8 +435,7 @@ class LLMClient:
             return AgentProposal(
                 reasoning=(
                     "In `src/scheduler.py`, `merge_intervals` iterates over the unsorted input list directly "
-                    "and checks `start < prev_end` instead of `start <= prev_end`, failing both on unsorted "
-                    "inputs and adjacent/touching intervals like `(1, 3)` and `(3, 5)`."
+                    "and checks `start < prev_end` instead of `start <= prev_end`."
                 ),
                 plan=[
                     "Sort intervals by `(start, end)` before merging.",

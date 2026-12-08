@@ -1,4 +1,4 @@
-"""FastAPI entrypoint exposing REST control endpoints and live SSE streams."""
+"""FastAPI entrypoint exposing REST control endpoints, approval gates, tool audits, and live SSE streams."""
 
 from __future__ import annotations
 
@@ -11,7 +11,15 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from app.config import settings
 from app.db import Database
-from app.models import AgentRun, BatchCreateRequest, HarnessMetrics, StreamEvent, TaskCreateRequest
+from app.models import (
+    AgentRun,
+    BatchCreateRequest,
+    HarnessMetrics,
+    RejectRequest,
+    StreamEvent,
+    TaskCreateRequest,
+    ToolAuditRecord,
+)
 from app.orchestrator.manager import OrchestratorManager
 from app.streaming.event_bus import EventBus
 
@@ -61,7 +69,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="Cloud-Native AI Coding Harness",
-        version="1.0.0",
+        version="2.0.0-phase1",
         lifespan=lifespan,
     )
 
@@ -81,6 +89,7 @@ def create_app() -> FastAPI:
     async def health() -> dict[str, str | int]:
         return {
             "status": "ok",
+            "version": "phase-1",
             "sandbox_driver": orchestrator.active_driver_name,
             "llm_provider": settings.llm_provider,
             "max_concurrent_agents": settings.max_concurrent_agents,
@@ -104,7 +113,6 @@ def create_app() -> FastAPI:
 
     @app.post("/api/demo/launch-5-agents", response_model=list[AgentRun], status_code=201)
     async def launch_five_demo_agents() -> list[AgentRun]:
-        """Launch all 5 sample_repo bug-fix agents concurrently."""
         return await orchestrator.submit_batch(DEMO_FIVE_AGENT_TASKS)
 
     @app.get("/api/runs/{run_id}", response_model=AgentRun)
@@ -120,6 +128,27 @@ def create_app() -> FastAPI:
         if not run:
             raise HTTPException(status_code=404, detail="Run not found")
         return await asyncio.to_thread(db.list_events, run_id)
+
+    @app.get("/api/runs/{run_id}/tools", response_model=list[ToolAuditRecord])
+    async def get_run_tools(run_id: str) -> list[ToolAuditRecord]:
+        run = await asyncio.to_thread(db.get_run, run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return await asyncio.to_thread(db.list_tool_audits, run_id)
+
+    @app.post("/api/runs/{run_id}/approve", response_model=AgentRun)
+    async def approve_run(run_id: str) -> AgentRun:
+        run = await orchestrator.approve_run(run_id)
+        if not run:
+            raise HTTPException(status_code=400, detail="Run is not awaiting approval")
+        return run
+
+    @app.post("/api/runs/{run_id}/reject", response_model=AgentRun)
+    async def reject_run(run_id: str, body: RejectRequest) -> AgentRun:
+        run = await orchestrator.reject_run(run_id, body.reason)
+        if not run:
+            raise HTTPException(status_code=400, detail="Run is not awaiting approval")
+        return run
 
     @app.get("/api/runs/{run_id}/patch", response_class=PlainTextResponse)
     async def download_patch(run_id: str) -> PlainTextResponse:

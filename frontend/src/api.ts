@@ -1,7 +1,14 @@
-import { AgentRun, HarnessMetrics, StreamEvent, TaskCreatePayload } from "./types";
+import {
+  AgentRun,
+  HarnessMetrics,
+  StreamEvent,
+  TaskCreatePayload,
+  ToolAuditRecord,
+} from "./types";
 
 export const API_BASE =
-  (import.meta.env.VITE_API_BASE as string | undefined) || "http://localhost:8000";
+  (import.meta.env.VITE_API_BASE as string | undefined) ||
+  `${window.location.protocol}//${window.location.hostname}:8000`;
 
 async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
@@ -20,6 +27,7 @@ export const api = {
   listRuns: () => jsonFetch<AgentRun[]>("/api/runs"),
   getRun: (id: string) => jsonFetch<AgentRun>(`/api/runs/${id}`),
   getRunEvents: (id: string) => jsonFetch<StreamEvent[]>(`/api/runs/${id}/events`),
+  getRunTools: (id: string) => jsonFetch<ToolAuditRecord[]>(`/api/runs/${id}/tools`),
   createRun: (payload: TaskCreatePayload) =>
     jsonFetch<AgentRun>("/api/runs", {
       method: "POST",
@@ -27,6 +35,13 @@ export const api = {
     }),
   launchDemoFive: () =>
     jsonFetch<AgentRun[]>("/api/demo/launch-5-agents", { method: "POST" }),
+  approveRun: (id: string) =>
+    jsonFetch<AgentRun>(`/api/runs/${id}/approve`, { method: "POST" }),
+  rejectRun: (id: string, reason = "Rejected by user during review.") =>
+    jsonFetch<AgentRun>(`/api/runs/${id}/reject`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
   cancelRun: (id: string) =>
     jsonFetch<{ cancelled: boolean }>(`/api/runs/${id}/cancel`, { method: "POST" }),
   patchDownloadUrl: (id: string) => `${API_BASE}/api/runs/${id}/patch`,

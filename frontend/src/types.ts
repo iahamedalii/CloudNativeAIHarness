@@ -1,4 +1,11 @@
-export type RunStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+export type RunStatus =
+  | "queued"
+  | "running"
+  | "awaiting_approval"
+  | "completed"
+  | "rejected"
+  | "failed"
+  | "cancelled";
 
 export type AgentPhase =
   | "QUEUED"
@@ -8,8 +15,11 @@ export type AgentPhase =
   | "CODING"
   | "TESTING"
   | "SELF_HEALING"
+  | "REVIEWING"
+  | "AWAITING_APPROVAL"
   | "PATCH_DELIVERY"
   | "DONE"
+  | "REJECTED"
   | "FAILED";
 
 export type EventType =
@@ -18,7 +28,30 @@ export type EventType =
   | "trace"
   | "reasoning"
   | "terminal"
-  | "diff";
+  | "diff"
+  | "review"
+  | "tool_audit";
+
+export interface ReviewReport {
+  status: "ACCEPTED" | "NEEDS_REVISION" | string;
+  summary: string;
+  findings: string[];
+  security_notes: string[];
+  recommendation: string;
+}
+
+export interface ToolAuditRecord {
+  id: string;
+  run_id: string;
+  role: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  allowed: boolean;
+  ok: boolean;
+  duration_ms: number;
+  summary: string;
+  timestamp: string;
+}
 
 export interface AgentRun {
   id: string;
@@ -31,6 +64,7 @@ export interface AgentRun {
   phase: AgentPhase;
   iteration: number;
   max_iterations: number;
+  require_approval: boolean;
   sandbox_driver: string;
   sandbox_id: string;
   cache_hit: boolean | null;
@@ -40,6 +74,9 @@ export interface AgentRun {
   files_changed: number;
   lines_added: number;
   lines_removed: number;
+  review_status: string;
+  review_report: ReviewReport | null;
+  role_states: Record<string, string>;
   error: string | null;
   created_at: string;
   started_at: string | null;
@@ -59,6 +96,7 @@ export interface HarnessMetrics {
   max_concurrent_agents: number;
   active_agents: number;
   queued_tasks: number;
+  awaiting_approval_runs: number;
   completed_runs: number;
   failed_runs: number;
   total_runs: number;
@@ -75,4 +113,5 @@ export interface TaskCreatePayload {
   prompt: string;
   test_command: string;
   branch: string;
+  require_approval?: boolean;
 }

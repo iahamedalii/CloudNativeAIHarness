@@ -1,4 +1,4 @@
-"""Thread-safe SQLite persistence for runs and streaming events."""
+"""Thread-safe SQLite persistence for runs, streaming events, and tool audit logs."""
 
 from __future__ import annotations
 
@@ -8,7 +8,16 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from app.models import AgentPhase, AgentRun, EventType, RunStatus, StreamEvent
+from app.models import (
+    AgentPhase,
+    AgentRole,
+    AgentRun,
+    EventType,
+    ReviewReport,
+    RunStatus,
+    StreamEvent,
+    ToolAuditRecord,
+)
 
 
 class Database:
@@ -38,6 +47,7 @@ class Database:
                     phase TEXT NOT NULL,
                     iteration INTEGER NOT NULL,
                     max_iterations INTEGER NOT NULL,
+                    require_approval INTEGER NOT NULL DEFAULT 1,
                     sandbox_driver TEXT NOT NULL DEFAULT '',
                     sandbox_id TEXT NOT NULL DEFAULT '',
                     cache_hit INTEGER,
@@ -47,6 +57,9 @@ class Database:
                     files_changed INTEGER NOT NULL DEFAULT 0,
                     lines_added INTEGER NOT NULL DEFAULT 0,
                     lines_removed INTEGER NOT NULL DEFAULT 0,
+                    review_status TEXT NOT NULL DEFAULT '',
+                    review_report_json TEXT,
+                    role_states_json TEXT,
                     error TEXT,
                     created_at TEXT NOT NULL,
                     started_at TEXT,
@@ -54,6 +67,20 @@ class Database:
                 )
                 """
             )
+            # Safe additive migrations for existing v1 SQLite databases
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()
+            }
+            migrations = [
+                ("require_approval", "INTEGER NOT NULL DEFAULT 1"),
+                ("review_status", "TEXT NOT NULL DEFAULT ''"),
+                ("review_report_json", "TEXT"),
+                ("role_states_json", "TEXT"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_def}")
+
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS events (
@@ -68,19 +95,48 @@ class Database:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, timestamp)")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tool_audits (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    arguments_json TEXT NOT NULL,
+                    allowed INTEGER NOT NULL,
+                    ok INTEGER NOT NULL,
+                    duration_ms REAL NOT NULL,
+                    summary TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    FOREIGN KEY (run_id) REFERENCES runs(id)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tool_audits_run_id ON tool_audits(run_id)")
             conn.commit()
 
     def save_run(self, run: AgentRun) -> None:
+        review_json = None
+        if run.review_report is not None:
+            data = (
+                run.review_report.model_dump()
+                if hasattr(run.review_report, "model_dump")
+                else run.review_report.dict()
+            )
+            review_json = json.dumps(data)
+
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO runs (
                     id, title, repo_url, prompt, test_command, branch,
-                    status, phase, iteration, max_iterations, sandbox_driver,
-                    sandbox_id, cache_hit, startup_ms, tests_passed,
+                    status, phase, iteration, max_iterations, require_approval,
+                    sandbox_driver, sandbox_id, cache_hit, startup_ms, tests_passed,
                     patch_diff, files_changed, lines_added, lines_removed,
+                    review_status, review_report_json, role_states_json,
                     error, created_at, started_at, completed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run.id,
@@ -93,6 +149,7 @@ class Database:
                     run.phase.value,
                     run.iteration,
                     run.max_iterations,
+                    int(run.require_approval),
                     run.sandbox_driver,
                     run.sandbox_id,
                     None if run.cache_hit is None else int(run.cache_hit),
@@ -102,6 +159,9 @@ class Database:
                     run.files_changed,
                     run.lines_added,
                     run.lines_removed,
+                    run.review_status,
+                    review_json,
+                    json.dumps(run.role_states),
                     run.error,
                     run.created_at,
                     run.started_at,
@@ -158,8 +218,69 @@ class Database:
                 for row in rows
             ]
 
+    def save_tool_audit(self, record: ToolAuditRecord) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO tool_audits (
+                    id, run_id, role, tool_name, arguments_json,
+                    allowed, ok, duration_ms, summary, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.id,
+                    record.run_id,
+                    record.role.value,
+                    record.tool_name,
+                    json.dumps(record.arguments),
+                    int(record.allowed),
+                    int(record.ok),
+                    record.duration_ms,
+                    record.summary,
+                    record.timestamp,
+                ),
+            )
+            conn.commit()
+
+    def list_tool_audits(self, run_id: str) -> list[ToolAuditRecord]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tool_audits WHERE run_id = ? ORDER BY rowid ASC",
+                (run_id,),
+            ).fetchall()
+            return [
+                ToolAuditRecord(
+                    id=row["id"],
+                    run_id=row["run_id"],
+                    role=AgentRole(row["role"]),
+                    tool_name=row["tool_name"],
+                    arguments=json.loads(row["arguments_json"]),
+                    allowed=bool(row["allowed"]),
+                    ok=bool(row["ok"]),
+                    duration_ms=row["duration_ms"],
+                    summary=row["summary"],
+                    timestamp=row["timestamp"],
+                )
+                for row in rows
+            ]
+
     @staticmethod
     def _row_to_run(row: sqlite3.Row) -> AgentRun:
+        review_report = None
+        if row["review_report_json"]:
+            review_report = ReviewReport(**json.loads(row["review_report_json"]))
+
+        role_states = (
+            json.loads(row["role_states_json"])
+            if row["role_states_json"]
+            else {
+                "REPOSITORY_ANALYST": "pending",
+                "CODING_AGENT": "pending",
+                "TESTING_AGENT": "pending",
+                "REVIEW_AGENT": "pending",
+            }
+        )
+
         return AgentRun(
             id=row["id"],
             title=row["title"],
@@ -171,6 +292,7 @@ class Database:
             phase=AgentPhase(row["phase"]),
             iteration=row["iteration"],
             max_iterations=row["max_iterations"],
+            require_approval=bool(row["require_approval"]),
             sandbox_driver=row["sandbox_driver"],
             sandbox_id=row["sandbox_id"],
             cache_hit=None if row["cache_hit"] is None else bool(row["cache_hit"]),
@@ -180,6 +302,9 @@ class Database:
             files_changed=row["files_changed"],
             lines_added=row["lines_added"],
             lines_removed=row["lines_removed"],
+            review_status=row["review_status"] or "",
+            review_report=review_report,
+            role_states=role_states,
             error=row["error"],
             created_at=row["created_at"],
             started_at=row["started_at"],

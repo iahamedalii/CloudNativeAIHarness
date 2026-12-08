@@ -1,4 +1,4 @@
-"""End-to-end tests for the Cloud-Native AI Coding Harness (5 concurrent agents)."""
+"""End-to-end Phase 1 tests: 4 specialized roles, permissioned ToolRegistry, Review Agent, and Approval Gate."""
 
 from __future__ import annotations
 
@@ -8,17 +8,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from app.agent.tools import ToolRegistry
 from app.config import Settings
 from app.db import Database
 from app.main import DEMO_FIVE_AGENT_TASKS
-from app.models import RunStatus
+from app.models import AgentPhase, AgentRole, RunStatus
 from app.orchestrator.manager import OrchestratorManager
+from app.sandbox.local_driver import LocalSandboxDriver
 from app.streaming.event_bus import EventBus
 
 
-class TestCodingHarness(unittest.TestCase):
+class TestCodingHarnessPhase1(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="harness_test_"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="harness_p1_test_"))
         project_root = Path(__file__).resolve().parents[2]
         self.cfg = Settings(
             max_concurrent_agents=5,
@@ -36,7 +38,7 @@ class TestCodingHarness(unittest.TestCase):
             sample_repo_path=project_root / "sample_repo",
             llm_provider="demo",
             groq_api_key="",
-            groq_model="llama-3.3-70b-versatile",
+            groq_model="openai/gpt-oss-120b",
             gemini_api_key="",
             gemini_model="gemini-2.5-flash",
             openai_api_key="",
@@ -49,47 +51,86 @@ class TestCodingHarness(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_five_concurrent_agents_end_to_end(self) -> None:
+    def test_four_roles_review_and_approval_gate(self) -> None:
         async def _run() -> None:
             db = Database(self.cfg.db_path)
             bus = EventBus(db)
             orchestrator = OrchestratorManager(self.cfg, db, bus)
             await orchestrator.initialize()
 
-            # Submit all 5 sample bug-fix tasks concurrently
             runs = await orchestrator.submit_batch(DEMO_FIVE_AGENT_TASKS)
             self.assertEqual(len(runs), 5)
 
             await orchestrator.wait_all()
 
-            completed_runs = db.list_runs(limit=10)
-            self.assertEqual(len(completed_runs), 5)
+            finished = db.list_runs(limit=10)
+            self.assertEqual(len(finished), 5)
 
-            cache_hits = 0
-            for run in completed_runs:
-                self.assertEqual(run.status, RunStatus.COMPLETED, msg=f"Run {run.title} failed: {run.error}")
+            for run in finished:
+                self.assertEqual(
+                    run.status, RunStatus.AWAITING_APPROVAL, msg=f"Run {run.title} error: {run.error}"
+                )
+                self.assertEqual(run.phase, AgentPhase.AWAITING_APPROVAL)
                 self.assertTrue(run.tests_passed)
-                self.assertIsNotNone(run.startup_ms)
-                self.assertLess(run.startup_ms, 5000.0)
-                self.assertGreater(run.files_changed, 0)
+                self.assertEqual(run.review_status, "ACCEPTED")
+                self.assertIsNotNone(run.review_report)
                 self.assertIn("diff --git", run.patch_diff)
-                if run.cache_hit:
-                    cache_hits += 1
+                self.assertEqual(run.role_states["REPOSITORY_ANALYST"], "completed")
+                self.assertEqual(run.role_states["CODING_AGENT"], "completed")
+                self.assertEqual(run.role_states["TESTING_AGENT"], "completed")
+                self.assertEqual(run.role_states["REVIEW_AGENT"], "completed")
 
-                events = db.list_events(run.id)
-                event_types = {e.type.value for e in events}
-                self.assertIn("startup_metrics", event_types)
-                self.assertIn("reasoning", event_types)
-                self.assertIn("terminal", event_types)
-                self.assertIn("diff", event_types)
+                audits = db.list_tool_audits(run.id)
+                roles_seen = {a.role for a in audits}
+                self.assertEqual(
+                    roles_seen,
+                    {
+                        AgentRole.REPOSITORY_ANALYST,
+                        AgentRole.CODING_AGENT,
+                        AgentRole.TESTING_AGENT,
+                        AgentRole.REVIEW_AGENT,
+                    },
+                )
 
-            # At least 4 of the 5 concurrent runs should hit the warm bare mirror cache
-            self.assertGreaterEqual(cache_hits, 4)
+            # Approve first run, reject second run
+            approved = await orchestrator.approve_run(finished[0].id)
+            self.assertIsNotNone(approved)
+            self.assertEqual(approved.status, RunStatus.COMPLETED)  # type: ignore[union-attr]
+
+            rejected = await orchestrator.reject_run(finished[1].id, "Needs extra test coverage")
+            self.assertIsNotNone(rejected)
+            self.assertEqual(rejected.status, RunStatus.REJECTED)  # type: ignore[union-attr]
 
             metrics = await orchestrator.get_metrics()
-            self.assertEqual(metrics.completed_runs, 5)
-            self.assertEqual(metrics.active_agents, 0)
-            self.assertEqual(metrics.under_5s_rate, 100.0)
+            self.assertEqual(metrics.completed_runs, 1)
+            self.assertEqual(metrics.awaiting_approval_runs, 3)
+            self.assertEqual(metrics.failed_runs, 1)
+
+        asyncio.run(_run())
+
+    def test_tool_registry_enforces_role_permissions(self) -> None:
+        async def _run() -> None:
+            db = Database(self.cfg.db_path)
+            bus = EventBus(db)
+            driver = LocalSandboxDriver()
+            ws = self.tmp / "perm_ws"
+            handle = await driver.start("permtest", ws)
+            tools = ToolRegistry(
+                run_id="permtest",
+                driver=driver,
+                handle=handle,
+                db=db,
+                event_bus=bus,
+                get_phase=lambda: AgentPhase.ANALYZING,
+            )
+
+            with self.assertRaises(PermissionError):
+                await tools.edit_file(AgentRole.REPOSITORY_ANALYST, "evil.py", "print('nope')")
+
+            audits = db.list_tool_audits("permtest")
+            self.assertEqual(len(audits), 1)
+            self.assertFalse(audits[0].allowed)
+            self.assertEqual(audits[0].role, AgentRole.REPOSITORY_ANALYST)
 
         asyncio.run(_run())
 

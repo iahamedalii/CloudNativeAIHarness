@@ -1,5 +1,5 @@
 import React from "react";
-import { CheckCircle2, XCircle, Loader2, Clock, StopCircle, Zap } from "lucide-react";
+import { CheckCircle2, XCircle, Loader2, Clock, StopCircle, Zap, ShieldAlert } from "lucide-react";
 import { AgentRun } from "../types";
 
 interface Props {
@@ -17,8 +17,11 @@ const phaseColors: Record<string, string> = {
   CODING: "bg-amber-950 text-amber-300 border border-amber-800/60",
   TESTING: "bg-cyan-950 text-cyan-300 border border-cyan-800/60",
   SELF_HEALING: "bg-orange-950 text-orange-300 border border-orange-800/60",
+  REVIEWING: "bg-fuchsia-950 text-fuchsia-300 border border-fuchsia-800/60",
+  AWAITING_APPROVAL: "bg-amber-950 text-amber-300 border border-amber-700/80",
   PATCH_DELIVERY: "bg-teal-950 text-teal-300 border border-teal-800/60",
   DONE: "bg-emerald-950 text-emerald-300 border border-emerald-800/60",
+  REJECTED: "bg-rose-950 text-rose-300 border border-rose-800/60",
   FAILED: "bg-rose-950 text-rose-300 border border-rose-800/60",
 };
 
@@ -26,7 +29,7 @@ export const AgentList: React.FC<Props> = ({ runs, selectedId, onSelect, onCance
   if (runs.length === 0) {
     return (
       <div className="p-6 text-center text-slate-500 text-sm">
-        No agent runs yet. Click <span className="text-cyan-400 font-medium">Launch 5 Demo Agents</span> or{" "}
+        No agent runs yet. Click <span className="text-cyan-400 font-medium">Launch 5 Concurrent Agents</span> or{" "}
         <span className="text-slate-300 font-medium">New Task</span> to begin.
       </div>
     );
@@ -52,7 +55,12 @@ export const AgentList: React.FC<Props> = ({ runs, selectedId, onSelect, onCance
                 {run.status === "completed" && (
                   <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                 )}
-                {(run.status === "failed" || run.status === "cancelled") && (
+                {run.status === "awaiting_approval" && (
+                  <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
+                )}
+                {(run.status === "failed" ||
+                  run.status === "cancelled" ||
+                  run.status === "rejected") && (
                   <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
                 )}
                 {run.status === "running" && (

@@ -1,4 +1,4 @@
-"""Bounded-concurrency Orchestrator managing 4-5 concurrent coding agents."""
+"""Bounded-concurrency Orchestrator managing 4-5+ concurrent coding agents and human approval gates."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from app.models import (
     HarnessMetrics,
     RunStatus,
     TaskCreateRequest,
+    utc_now_iso,
 )
 from app.sandbox.base import SandboxDriver
 from app.sandbox.docker_driver import DockerSandboxDriver
@@ -43,7 +44,6 @@ class OrchestratorManager:
         self._driver: SandboxDriver = LocalSandboxDriver()
 
     async def initialize(self) -> None:
-        """Select Docker sandbox driver when configured and reachable; otherwise fall back to local."""
         if self.cfg.sandbox_driver == "docker" and await DockerSandboxDriver.is_available():
             self._driver = DockerSandboxDriver(self.cfg)
         else:
@@ -68,6 +68,7 @@ class OrchestratorManager:
             status=RunStatus.QUEUED,
             phase=AgentPhase.QUEUED,
             max_iterations=req.max_iterations or self.cfg.max_agent_iterations,
+            require_approval=req.require_approval,
             sandbox_driver=self._driver.name,
         )
         await self._persist_run(run)
@@ -75,7 +76,11 @@ class OrchestratorManager:
             run.id,
             EventType.RUN_STATUS,
             AgentPhase.QUEUED,
-            {"status": RunStatus.QUEUED.value, "phase": AgentPhase.QUEUED.value},
+            {
+                "status": RunStatus.QUEUED.value,
+                "phase": AgentPhase.QUEUED.value,
+                "role_states": run.role_states,
+            },
         )
 
         self._queued_run_ids.add(run_id)
@@ -93,6 +98,7 @@ class OrchestratorManager:
     async def _run_with_concurrency_limit(self, run: AgentRun) -> AgentRun:
         loop_runner = AutonomousAgentLoop(
             cfg=self.cfg,
+            db=self.db,
             repo_cache=self.repo_cache,
             sandbox_driver=self._driver,
             llm_client=self.llm_client,
@@ -119,6 +125,66 @@ class OrchestratorManager:
         finally:
             self._queued_run_ids.discard(run.id)
 
+    async def approve_run(self, run_id: str) -> Optional[AgentRun]:
+        run = await asyncio.to_thread(self.db.get_run, run_id)
+        if not run or run.status != RunStatus.AWAITING_APPROVAL:
+            return None
+        run.status = RunStatus.COMPLETED
+        run.phase = AgentPhase.DONE
+        run.completed_at = utc_now_iso()
+        await self._persist_run(run)
+        await self.event_bus.emit(
+            run.id,
+            EventType.TRACE,
+            AgentPhase.DONE,
+            {
+                "step": "User Approval Gate — Approved",
+                "detail": "Patch approved by user and marked ready for delivery.",
+                "duration_ms": 0,
+                "ok": True,
+            },
+        )
+        await self.event_bus.emit(
+            run.id,
+            EventType.RUN_STATUS,
+            AgentPhase.DONE,
+            {"status": run.status.value, "phase": run.phase.value, "role_states": run.role_states},
+        )
+        return run
+
+    async def reject_run(self, run_id: str, reason: str) -> Optional[AgentRun]:
+        run = await asyncio.to_thread(self.db.get_run, run_id)
+        if not run or run.status != RunStatus.AWAITING_APPROVAL:
+            return None
+        run.status = RunStatus.REJECTED
+        run.phase = AgentPhase.REJECTED
+        run.error = reason
+        run.completed_at = utc_now_iso()
+        await self._persist_run(run)
+        await self.event_bus.emit(
+            run.id,
+            EventType.TRACE,
+            AgentPhase.REJECTED,
+            {
+                "step": "User Approval Gate — Rejected",
+                "detail": reason,
+                "duration_ms": 0,
+                "ok": False,
+            },
+        )
+        await self.event_bus.emit(
+            run.id,
+            EventType.RUN_STATUS,
+            AgentPhase.REJECTED,
+            {
+                "status": run.status.value,
+                "phase": run.phase.value,
+                "role_states": run.role_states,
+                "error": reason,
+            },
+        )
+        return run
+
     async def cancel_run(self, run_id: str) -> bool:
         task = self._tasks.get(run_id)
         if task and not task.done():
@@ -132,8 +198,11 @@ class OrchestratorManager:
 
     async def get_metrics(self) -> HarnessMetrics:
         runs = await asyncio.to_thread(self.db.list_runs, 500)
+        awaiting = sum(1 for r in runs if r.status == RunStatus.AWAITING_APPROVAL)
         completed = sum(1 for r in runs if r.status == RunStatus.COMPLETED)
-        failed = sum(1 for r in runs if r.status in {RunStatus.FAILED, RunStatus.CANCELLED})
+        failed = sum(
+            1 for r in runs if r.status in {RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.REJECTED}
+        )
 
         startups = [r.startup_ms for r in runs if r.startup_ms is not None]
         avg_startup = round(sum(startups) / len(startups), 1) if startups else 0.0
@@ -154,6 +223,7 @@ class OrchestratorManager:
             max_concurrent_agents=self.cfg.max_concurrent_agents,
             active_agents=len(self._active_run_ids),
             queued_tasks=len(self._queued_run_ids),
+            awaiting_approval_runs=awaiting,
             completed_runs=completed,
             failed_runs=failed,
             total_runs=len(runs),
