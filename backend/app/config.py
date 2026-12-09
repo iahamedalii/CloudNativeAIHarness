@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,13 +46,26 @@ class Settings:
     anthropic_api_key: str
     anthropic_model: str
     cors_origins: list[str]
+    # Phase 3 distributed systems settings
+    database_url: str = ""
+    redis_url: str = ""
+    execution_mode: str = "inline"  # "inline" | "worker"
+    worker_id: str = ""
+    worker_concurrency: int = 3
+    lease_ttl_seconds: int = 45
+    heartbeat_interval_seconds: int = 10
 
     @classmethod
     def from_env(cls) -> "Settings":
         project_root = Path(__file__).resolve().parents[2]
         default_sample = project_root / "sample_repo"
+        max_agents = max(1, int(os.getenv("MAX_CONCURRENT_AGENTS", "5")))
+        redis_url = os.getenv("REDIS_URL", "").strip()
+        default_mode = "worker" if redis_url else "inline"
+        default_worker_id = f"worker-{socket.gethostname()[:12]}"
+
         return cls(
-            max_concurrent_agents=max(1, int(os.getenv("MAX_CONCURRENT_AGENTS", "5"))),
+            max_concurrent_agents=max_agents,
             max_agent_iterations=max(1, int(os.getenv("MAX_AGENT_ITERATIONS", "3"))),
             agent_timeout_seconds=max(30, int(os.getenv("AGENT_TIMEOUT_SECONDS", "300"))),
             sandbox_driver=os.getenv("SANDBOX_DRIVER", "docker").strip().lower(),
@@ -78,6 +92,13 @@ class Settings:
                 for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000").split(",")
                 if origin.strip()
             ],
+            database_url=os.getenv("DATABASE_URL", "").strip(),
+            redis_url=redis_url,
+            execution_mode=os.getenv("EXECUTION_MODE", default_mode).strip().lower(),
+            worker_id=os.getenv("WORKER_ID", default_worker_id).strip(),
+            worker_concurrency=max(1, int(os.getenv("WORKER_CONCURRENCY", str(min(max_agents, 3))))),
+            lease_ttl_seconds=max(15, int(os.getenv("LEASE_TTL_SECONDS", "45"))),
+            heartbeat_interval_seconds=max(3, int(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "10"))),
         )
 
 

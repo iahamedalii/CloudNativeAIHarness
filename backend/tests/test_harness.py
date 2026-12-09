@@ -1,4 +1,4 @@
-"""End-to-end Phase 1 + Phase 2 tests: 4 roles, RBAC ToolRegistry, Approval Gate, Safe ZIP Upload, Artifacts, Clear History."""
+"""End-to-end Phase 1 + Phase 2 + Phase 3 tests: 4 roles, RBAC, Artifacts, Safe ZIP, Worker Leases & Crash Recovery."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import shutil
 import tempfile
 import unittest
 import zipfile
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.agent.tools import ToolRegistry
@@ -17,13 +19,15 @@ from app.db import Database
 from app.main import DEMO_FIVE_AGENT_TASKS
 from app.models import AgentPhase, AgentRole, RunStatus, TaskCreateRequest
 from app.orchestrator.manager import OrchestratorManager
+from app.queue import TaskQueue
 from app.sandbox.local_driver import LocalSandboxDriver
 from app.streaming.event_bus import EventBus
+from app.worker import HarnessWorker
 
 
-class TestCodingHarnessPhase2(unittest.TestCase):
+class TestCodingHarnessPhase3(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="harness_p2_test_"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="harness_p3_test_"))
         project_root = Path(__file__).resolve().parents[2]
         self.cfg = Settings(
             max_concurrent_agents=5,
@@ -49,6 +53,13 @@ class TestCodingHarnessPhase2(unittest.TestCase):
             anthropic_api_key="",
             anthropic_model="claude-3-5-sonnet-20241022",
             cors_origins=["*"],
+            database_url="",
+            redis_url="",
+            execution_mode="inline",
+            worker_id="worker-test-1",
+            worker_concurrency=2,
+            lease_ttl_seconds=30,
+            heartbeat_interval_seconds=5,
         )
 
     def tearDown(self) -> None:
@@ -73,7 +84,6 @@ class TestCodingHarnessPhase2(unittest.TestCase):
                 self.assertEqual(run.review_status, "ACCEPTED")
                 self.assertIn("diff --git", run.patch_diff)
 
-                # Verify Phase 2 artifact bundle exists
                 zip_path = orchestrator.artifacts.get_artifact_path(run.id, "modified-project.zip")
                 rep_path = orchestrator.artifacts.get_artifact_path(run.id, "execution-report.json")
                 self.assertIsNotNone(zip_path)
@@ -82,11 +92,14 @@ class TestCodingHarnessPhase2(unittest.TestCase):
                 self.assertEqual(report_data["task_id"], run.id)
                 self.assertTrue(report_data["tests_passed"])
 
+                # Verify Phase 3 executor meta events appear in terminal stream
+                term_events = [e for e in db.list_events(run.id) if e.type.value == "terminal"]
+                self.assertTrue(any(e.payload.get("stream") == "meta" for e in term_events))
+
             approved = await orchestrator.approve_run(finished[0].id)
             self.assertIsNotNone(approved)
             self.assertEqual(approved.status, RunStatus.COMPLETED)  # type: ignore[union-attr]
 
-            # Clear finished runs
             deleted = await orchestrator.clear_history()
             self.assertEqual(deleted, 5)
             self.assertEqual(len(db.list_runs(limit=10)), 0)
@@ -100,14 +113,12 @@ class TestCodingHarnessPhase2(unittest.TestCase):
             orchestrator = OrchestratorManager(self.cfg, db, bus)
             await orchestrator.initialize()
 
-            # 1. Malicious path traversal ZIP must be rejected
             bad_buf = io.BytesIO()
             with zipfile.ZipFile(bad_buf, "w") as zf:
                 zf.writestr("../escape.txt", "evil")
             with self.assertRaises(ValueError):
                 await orchestrator.repo_cache.ingest_zip_upload("bad.zip", bad_buf.getvalue())
 
-            # 2. Valid ZIP of sample_repo must ingest and run end-to-end
             good_buf = io.BytesIO()
             with zipfile.ZipFile(good_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                 for p in sorted(self.cfg.sample_repo_path.rglob("*")):
@@ -149,6 +160,59 @@ class TestCodingHarnessPhase2(unittest.TestCase):
             )
             with self.assertRaises(PermissionError):
                 await tools.edit_file(AgentRole.REPOSITORY_ANALYST, "evil.py", "print('nope')")
+
+        asyncio.run(_run())
+
+    def test_distributed_worker_mode_leases_and_crash_recovery(self) -> None:
+        async def _run() -> None:
+            worker_cfg = replace(self.cfg, execution_mode="worker")
+            db = Database(worker_cfg.db_path)
+            bus = EventBus(db)
+            queue = TaskQueue()
+            orchestrator = OrchestratorManager(worker_cfg, db, bus, task_queue=queue)
+            await orchestrator.initialize()
+
+            # 1. Submitting in worker mode queues job without executing inline
+            submitted = await orchestrator.submit_task(DEMO_FIVE_AGENT_TASKS[0])
+            self.assertEqual(submitted.status, RunStatus.QUEUED)
+
+            dequeued_id = await queue.dequeue(timeout=1)
+            self.assertEqual(dequeued_id, submitted.id)
+
+            # 2. Worker executes claimed run end-to-end and records worker_id
+            worker = HarnessWorker(worker_cfg, db, bus, queue, worker_id="worker-alpha")
+            await worker.initialize()
+            await queue.register_worker_heartbeat("worker-alpha", active_runs=1, concurrency=3, sandbox_driver="local")
+
+            result = await worker.process_run_id(submitted.id)
+            self.assertIsNotNone(result)
+            self.assertEqual(result.status, RunStatus.AWAITING_APPROVAL)  # type: ignore[union-attr]
+            self.assertEqual(result.worker_id, "worker-alpha")  # type: ignore[union-attr]
+            self.assertEqual(result.attempt_count, 1)  # type: ignore[union-attr]
+
+            # Double-claiming an already-claimed run must return None
+            duplicate = db.claim_run(submitted.id, "worker-beta", lease_ttl_seconds=30)
+            self.assertIsNone(duplicate)
+
+            # Metrics report active worker + backends
+            metrics = await orchestrator.get_metrics()
+            self.assertEqual(metrics.active_workers, 1)
+            self.assertEqual(metrics.worker_ids, ["worker-alpha"])
+            self.assertEqual(metrics.execution_mode, "worker")
+
+            # 3. Crash recovery: expired lease on attempt 1 re-queues the run
+            crashed = await orchestrator.submit_task(DEMO_FIVE_AGENT_TASKS[1])
+            claimed = db.claim_run(crashed.id, "worker-dead", lease_ttl_seconds=30)
+            self.assertIsNotNone(claimed)
+            assert claimed is not None
+            claimed.lease_expires_at = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+            db.save_run(claimed)
+
+            reclaimed = db.reclaim_stale_runs(max_attempts=2)
+            self.assertEqual(reclaimed, [crashed.id])
+            recovered = db.get_run(crashed.id)
+            self.assertIsNotNone(recovered)
+            self.assertEqual(recovered.status, RunStatus.QUEUED)  # type: ignore[union-attr]
 
         asyncio.run(_run())
 

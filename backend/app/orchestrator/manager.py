@@ -1,4 +1,4 @@
-"""Bounded-concurrency Orchestrator managing concurrent coding agents, artifacts, and approval gates."""
+"""Orchestrator managing task submission, distributed Redis dispatch or inline execution, artifacts, and approval gates."""
 
 from __future__ import annotations
 
@@ -19,8 +19,10 @@ from app.models import (
     HarnessMetrics,
     RunStatus,
     TaskCreateRequest,
+    WorkerInfo,
     utc_now_iso,
 )
+from app.queue import TaskQueue
 from app.sandbox.base import SandboxDriver
 from app.sandbox.docker_driver import DockerSandboxDriver
 from app.sandbox.local_driver import LocalSandboxDriver
@@ -28,10 +30,17 @@ from app.streaming.event_bus import EventBus
 
 
 class OrchestratorManager:
-    def __init__(self, cfg: Settings, db: Database, event_bus: EventBus):
+    def __init__(
+        self,
+        cfg: Settings,
+        db: Database,
+        event_bus: EventBus,
+        task_queue: Optional[TaskQueue] = None,
+    ):
         self.cfg = cfg
         self.db = db
         self.event_bus = event_bus
+        self.task_queue = task_queue or TaskQueue(redis_url=cfg.redis_url)
         self.repo_cache = RepoCacheManager(
             cache_dir=cfg.cache_dir,
             workspace_root=cfg.workspace_root,
@@ -85,6 +94,12 @@ class OrchestratorManager:
             },
         )
 
+        if self.cfg.execution_mode == "worker":
+            # Distributed mode: hand off to Redis queue for external worker containers
+            await self.task_queue.enqueue(run_id)
+            return run
+
+        # Inline mode: execute locally inside the FastAPI process (used in unit tests / dev without Redis)
         self._queued_run_ids.add(run_id)
         task = asyncio.create_task(self._run_with_concurrency_limit(run), name=f"agent-{run_id}")
         self._tasks[run_id] = task
@@ -112,6 +127,7 @@ class OrchestratorManager:
             async with self._semaphore:
                 self._queued_run_ids.discard(run.id)
                 self._active_run_ids.add(run.id)
+                run.worker_id = "inline-orchestrator"
                 try:
                     return await asyncio.wait_for(
                         loop_runner.execute(run),
@@ -199,11 +215,17 @@ class OrchestratorManager:
         return len(deleted_ids)
 
     async def cancel_run(self, run_id: str) -> bool:
+        if self.cfg.execution_mode == "worker":
+            await self.task_queue.request_cancel(run_id)
+            return True
         task = self._tasks.get(run_id)
         if task and not task.done():
             task.cancel()
             return True
         return False
+
+    async def list_workers(self) -> list[WorkerInfo]:
+        return await self.task_queue.list_active_workers()
 
     async def wait_all(self) -> None:
         if self._tasks:
@@ -211,6 +233,9 @@ class OrchestratorManager:
 
     async def get_metrics(self) -> HarnessMetrics:
         runs = await asyncio.to_thread(self.db.list_runs, 500)
+        db_active, db_queued = await asyncio.to_thread(self.db.count_active_and_queued)
+        workers = await self.task_queue.list_active_workers()
+
         awaiting = sum(1 for r in runs if r.status == RunStatus.AWAITING_APPROVAL)
         completed = sum(1 for r in runs if r.status == RunStatus.COMPLETED)
         failed = sum(
@@ -232,10 +257,21 @@ class OrchestratorManager:
             else 0.0
         )
 
+        if self.cfg.execution_mode == "worker":
+            active_agents = db_active
+            queued_tasks = db_queued
+            effective_capacity = (
+                sum(w.concurrency for w in workers) if workers else self.cfg.max_concurrent_agents
+            )
+        else:
+            active_agents = len(self._active_run_ids)
+            queued_tasks = len(self._queued_run_ids)
+            effective_capacity = self.cfg.max_concurrent_agents
+
         return HarnessMetrics(
-            max_concurrent_agents=self.cfg.max_concurrent_agents,
-            active_agents=len(self._active_run_ids),
-            queued_tasks=len(self._queued_run_ids),
+            max_concurrent_agents=effective_capacity,
+            active_agents=active_agents,
+            queued_tasks=queued_tasks,
             awaiting_approval_runs=awaiting,
             completed_runs=completed,
             failed_runs=failed,
@@ -245,4 +281,9 @@ class OrchestratorManager:
             cache_hit_rate=cache_hit_rate,
             sandbox_driver=self._driver.name,
             llm_provider=self.cfg.llm_provider,
+            active_workers=len(workers),
+            worker_ids=[w.worker_id for w in workers],
+            database_backend=self.db.backend_name,
+            queue_backend=self.task_queue.backend_name,
+            execution_mode=self.cfg.execution_mode,
         )

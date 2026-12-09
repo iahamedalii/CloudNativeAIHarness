@@ -67,6 +67,9 @@ export interface AgentRun {
   require_approval: boolean;
   sandbox_driver: string;
   sandbox_id: string;
+  worker_id: string;
+  lease_expires_at: string | null;
+  attempt_count: number;
   cache_hit: boolean | null;
   startup_ms: number | null;
   tests_passed: boolean | null;
@@ -105,6 +108,11 @@ export interface HarnessMetrics {
   cache_hit_rate: number;
   sandbox_driver: string;
   llm_provider: string;
+  active_workers: number;
+  worker_ids: string[];
+  database_backend: string;
+  queue_backend: string;
+  execution_mode: string;
 }
 
 export interface TaskCreatePayload {

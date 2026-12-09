@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -55,6 +56,40 @@ Respond ONLY with a valid JSON object matching this exact schema (no markdown fe
 """
 
 
+PROPOSAL_GEMINI_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "reasoning": {"type": "STRING"},
+        "plan": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "edits": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "path": {"type": "STRING"},
+                    "content": {"type": "STRING"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+        "summary": {"type": "STRING"},
+    },
+    "required": ["reasoning", "plan", "edits", "summary"],
+}
+
+REVIEW_GEMINI_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "status": {"type": "STRING", "enum": ["ACCEPTED", "NEEDS_REVISION"]},
+        "summary": {"type": "STRING"},
+        "findings": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "security_notes": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "recommendation": {"type": "STRING"},
+    },
+    "required": ["status", "summary", "findings", "security_notes", "recommendation"],
+}
+
+
 class LLMClient:
     def __init__(self, cfg: Settings):
         self.cfg = cfg
@@ -71,10 +106,21 @@ class LLMClient:
         user_msg = self._build_user_message(
             task_prompt, file_tree, file_contents, test_output, iteration, repo_summary
         )
-        raw = await self._dispatch_json_completion(SYSTEM_PROMPT, user_msg)
-        if raw is None:
-            return self._demo_propose(task_prompt, file_contents, test_output, iteration)
-        return self._parse_json_proposal(raw)
+        last_err: Exception | None = None
+        for attempt in range(2):
+            raw = await self._dispatch_json_completion(
+                SYSTEM_PROMPT, user_msg, gemini_schema=PROPOSAL_GEMINI_SCHEMA
+            )
+            if raw is None:
+                return self._demo_propose(task_prompt, file_contents, test_output, iteration)
+            try:
+                return self._parse_json_proposal(raw)
+            except (json.JSONDecodeError, ValueError) as exc:
+                last_err = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+        raise RuntimeError(f"LLM returned malformed JSON twice: {last_err}")
 
     async def review_patch(
         self,
@@ -91,12 +137,28 @@ class LLMClient:
             f"UNIFIED GIT DIFF:\n{diff_text[:10000]}\n\n"
             f"TEST EXECUTION EVIDENCE:\n{test_output[-4000:]}\n"
         )
-        raw = await self._dispatch_json_completion(REVIEW_SYSTEM_PROMPT, user_msg)
-        if raw is None:
-            return self._demo_review(task_prompt, diff_text, tests_passed, files_changed)
-        return self._parse_review_report(raw)
+        last_err: Exception | None = None
+        for attempt in range(2):
+            raw = await self._dispatch_json_completion(
+                REVIEW_SYSTEM_PROMPT, user_msg, gemini_schema=REVIEW_GEMINI_SCHEMA
+            )
+            if raw is None:
+                return self._demo_review(task_prompt, diff_text, tests_passed, files_changed)
+            try:
+                return self._parse_review_report(raw)
+            except (json.JSONDecodeError, ValueError) as exc:
+                last_err = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+        raise RuntimeError(f"Review Agent returned malformed JSON twice: {last_err}")
 
-    async def _dispatch_json_completion(self, system_prompt: str, user_msg: str) -> str | None:
+    async def _dispatch_json_completion(
+        self,
+        system_prompt: str,
+        user_msg: str,
+        gemini_schema: dict[str, Any] | None = None,
+    ) -> str | None:
         provider = self.cfg.llm_provider
         if provider == "groq" and self.cfg.groq_api_key:
             return await self._call_openai_compat(
@@ -108,14 +170,14 @@ class LLMClient:
             )
         if provider == "openai" and self.cfg.openai_api_key:
             return await self._call_openai_compat(
-                url="https://api.openai.com/v1/chat/completions",
+                url="https://api.openai.com/openai/v1/chat/completions",
                 api_key=self.cfg.openai_api_key,
                 model=self.cfg.openai_model,
                 system_prompt=system_prompt,
                 user_msg=user_msg,
             )
         if provider == "gemini" and self.cfg.gemini_api_key:
-            return await self._call_gemini(system_prompt, user_msg)
+            return await self._call_gemini(system_prompt, user_msg, response_schema=gemini_schema)
         if provider == "anthropic" and self.cfg.anthropic_api_key:
             return await self._call_anthropic(system_prompt, user_msg)
         return None
@@ -126,12 +188,23 @@ class LLMClient:
         body: dict[str, Any],
         headers: dict[str, str] | None = None,
         max_retries: int = 4,
+        timeout_s: float = 45.0,
     ) -> dict[str, Any]:
-        """POST JSON with exponential backoff on HTTP 429/503 rate limits."""
+        """POST JSON with jittered exponential backoff on HTTP 429/503 and transient timeouts."""
         delay = 1.5
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        last_exc: Exception | None = None
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
             for attempt in range(max_retries + 1):
-                resp = await client.post(url, headers=headers, json=body)
+                try:
+                    resp = await client.post(url, headers=headers, json=body)
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_exc = exc
+                    if attempt < max_retries:
+                        await asyncio.sleep(min(delay + random.uniform(0.2, 1.0), 12.0))
+                        delay *= 1.8
+                        continue
+                    raise RuntimeError(f"LLM request timed out/failed after {max_retries + 1} attempts ({type(exc).__name__})") from exc
+
                 if resp.status_code in {429, 503} and attempt < max_retries:
                     retry_after = resp.headers.get("retry-after")
                     wait_s = (
@@ -139,12 +212,12 @@ class LLMClient:
                         if retry_after and retry_after.replace(".", "", 1).isdigit()
                         else delay
                     )
-                    await asyncio.sleep(min(wait_s, 15.0))
-                    delay *= 2
+                    await asyncio.sleep(min(wait_s + random.uniform(0.2, 1.2), 20.0))
+                    delay *= 1.8
                     continue
                 resp.raise_for_status()
                 return resp.json()
-        raise RuntimeError("Exceeded maximum retries calling LLM provider.")
+        raise RuntimeError(f"Exceeded maximum retries calling LLM provider ({last_exc or '503/429'}).")
 
     @staticmethod
     def _build_user_message(
@@ -173,7 +246,12 @@ class LLMClient:
         fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
         if fence_match:
             cleaned = fence_match.group(1)
-        return json.loads(cleaned)
+        else:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                cleaned = cleaned[start : end + 1]
+        return json.loads(cleaned, strict=False)
 
     @classmethod
     def _parse_json_proposal(cls, raw_text: str) -> AgentProposal:
@@ -219,18 +297,46 @@ class LLMClient:
         payload = await self._post_with_retry(url, body, headers=headers)
         return payload["choices"][0]["message"]["content"]
 
-    async def _call_gemini(self, system_prompt: str, user_msg: str) -> str:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.cfg.gemini_model}:generateContent"
-        )
-        body = {
-            "system_instruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        }
-        payload = await self._post_with_retry(url, body, headers={"x-goog-api-key": self.cfg.gemini_api_key})
-        return payload["candidates"][0]["content"]["parts"][0]["text"]
+    async def _call_gemini(self, system_prompt: str, user_msg: str, response_schema: dict[str, Any] | None = None) -> str:
+        headers = {"x-goog-api-key": self.cfg.gemini_api_key}
+        models_to_try = [self.cfg.gemini_model]
+        if self.cfg.gemini_model != "gemini-flash-latest":
+            models_to_try.append("gemini-flash-latest")
+
+        last_err: Exception | None = None
+        for idx, model_name in enumerate(models_to_try):
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model_name}:generateContent"
+            )
+            gen_cfg: dict[str, Any] = {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            }
+            if response_schema is not None:
+                gen_cfg["responseSchema"] = response_schema
+            # Disable heavy hidden thinking tokens on Gemini 2.5 Flash for 5x faster structured JSON
+            if "2.5-flash" in model_name:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+            body = {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+                "generationConfig": gen_cfg,
+            }
+            try:
+                payload = await self._post_with_retry(
+                    url,
+                    body,
+                    headers=headers,
+                    max_retries=2 if idx == 0 and len(models_to_try) > 1 else 3,
+                    timeout_s=45.0,
+                )
+                return payload["candidates"][0]["content"]["parts"][0]["text"]
+            except Exception as exc:
+                last_err = exc
+                continue
+        raise RuntimeError(str(last_err) or f"Gemini request failed ({type(last_err).__name__})")
 
     async def _call_anthropic(self, system_prompt: str, user_msg: str) -> str:
         url = "https://api.anthropic.com/v1/messages"

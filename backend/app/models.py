@@ -1,4 +1,4 @@
-"""Pydantic domain models for runs, 4 specialized agent roles, tool audit logs, and SSE events."""
+"""Pydantic domain models for runs, 4 specialized agent roles, tool audit logs, workers, and SSE events."""
 
 from __future__ import annotations
 
@@ -135,6 +135,9 @@ class AgentRun(BaseModel):
     require_approval: bool = True
     sandbox_driver: str = ""
     sandbox_id: str = ""
+    worker_id: str = ""
+    lease_expires_at: Optional[str] = None
+    attempt_count: int = 0
     cache_hit: Optional[bool] = None
     startup_ms: Optional[float] = None
     tests_passed: Optional[bool] = None
@@ -158,6 +161,14 @@ class AgentRun(BaseModel):
     completed_at: Optional[str] = None
 
 
+class WorkerInfo(BaseModel):
+    worker_id: str
+    active_runs: int = 0
+    concurrency: int = 1
+    sandbox_driver: str = "docker"
+    last_seen: str = Field(default_factory=utc_now_iso)
+
+
 class HarnessMetrics(BaseModel):
     max_concurrent_agents: int
     active_agents: int
@@ -171,3 +182,8 @@ class HarnessMetrics(BaseModel):
     cache_hit_rate: float
     sandbox_driver: str
     llm_provider: str
+    active_workers: int = 0
+    worker_ids: list[str] = Field(default_factory=list)
+    database_backend: str = "sqlite"
+    queue_backend: str = "memory"
+    execution_mode: str = "inline"

@@ -1,4 +1,4 @@
-"""Autonomous multi-role execution loop with artifact bundle generation.
+"""Autonomous multi-role execution loop with artifact bundle generation and rich executor telemetry.
 
 Lifecycle:
   PROVISIONING -> ANALYZING (RepositoryAnalystAgent)
@@ -80,6 +80,8 @@ class AutonomousAgentLoop:
                 "status": run.status.value,
                 "phase": run.phase.value,
                 "iteration": run.iteration,
+                "worker_id": run.worker_id,
+                "sandbox_id": run.sandbox_id,
                 "startup_ms": run.startup_ms,
                 "cache_hit": run.cache_hit,
                 "tests_passed": run.tests_passed,
@@ -92,10 +94,19 @@ class AutonomousAgentLoop:
             },
         )
 
+    async def _term_meta(self, run: AgentRun, message: str) -> None:
+        await self.event_bus.emit(
+            run.id,
+            EventType.TERMINAL,
+            run.phase,
+            {"stream": "meta", "chunk": f"[executor] {message}\n"},
+        )
+
     async def execute(self, run: AgentRun) -> AgentRun:
         workspace_path = None
         sandbox_handle = None
-        run.started_at = utc_now_iso()
+        run.started_at = run.started_at or utc_now_iso()
+        worker_label = run.worker_id or "inline-orchestrator"
 
         try:
             # 1. PROVISIONING: Bare-mirror repo checkout + isolated sandbox boot
@@ -114,11 +125,18 @@ class AutonomousAgentLoop:
             run.startup_ms = total_startup_ms
             await self.persist_run(run)
 
+            await self._term_meta(
+                run,
+                f"worker={worker_label} | sandbox={sandbox_handle.driver}:{sandbox_handle.sandbox_id} "
+                f"| cache={'HIT' if prepared.cache_hit else 'MISS'} | startup={total_startup_ms:.0f}ms",
+            )
+
             await self.event_bus.emit(
                 run.id,
                 EventType.STARTUP_METRICS,
                 AgentPhase.PROVISIONING,
                 {
+                    "worker_id": worker_label,
                     "driver": sandbox_handle.driver,
                     "sandbox_id": sandbox_handle.sandbox_id,
                     "cache_hit": prepared.cache_hit,
@@ -135,7 +153,7 @@ class AutonomousAgentLoop:
                 {
                     "step": "Provision isolated sandbox",
                     "detail": (
-                        f"Driver={sandbox_handle.driver} ({sandbox_handle.sandbox_id}) | "
+                        f"Worker={worker_label} | Driver={sandbox_handle.driver} ({sandbox_handle.sandbox_id}) | "
                         f"Cache={'HIT' if prepared.cache_hit else 'MISS'} | "
                         f"Startup={total_startup_ms:.0f}ms"
                     ),
@@ -167,8 +185,10 @@ class AutonomousAgentLoop:
                 AgentPhase.ANALYZING,
                 role_updates={"REPOSITORY_ANALYST": "running"},
             )
+            await self._term_meta(run, "Repository Analyst Agent: indexing files and selecting task context...")
             t_analyze = time.perf_counter()
             repo_ctx = await self.analyst.analyze(tools, run.prompt)
+            await self._term_meta(run, f"Repository Analyst Agent: {repo_ctx.summary}")
 
             await self.event_bus.emit(
                 run.id,
@@ -195,10 +215,11 @@ class AutonomousAgentLoop:
                 run.id,
                 EventType.TERMINAL,
                 AgentPhase.ANALYZING,
-                {"stream": "cmd", "chunk": f"$ {run.test_command}\n"},
+                {"stream": "cmd", "chunk": f"\n$ {run.test_command}\n"},
             )
             baseline = await self.tester.execute_tests(tools, run.test_command, on_output=_stream_terminal)
             last_test_output = f"EXIT_CODE={baseline.exit_code}\n{baseline.stdout}\n{baseline.stderr}"
+            await self._term_meta(run, f"Baseline test exited with code {baseline.exit_code} ({baseline.duration_ms:.0f}ms)")
 
             await self.event_bus.emit(
                 run.id,
@@ -227,6 +248,7 @@ class AutonomousAgentLoop:
                     phase_plan,
                     role_updates={"CODING_AGENT": "running", "TESTING_AGENT": "pending"},
                 )
+                await self._term_meta(run, f"Coding Agent (Iteration {iteration}/{run.max_iterations}): generating patch...")
 
                 t_code = time.perf_counter()
                 proposal, edited_paths = await self.coder.plan_and_implement(
@@ -251,6 +273,7 @@ class AutonomousAgentLoop:
 
                 await self._set_phase(run, AgentPhase.CODING)
                 if not edited_paths:
+                    await self._term_meta(run, "Coding Agent produced no file edits.")
                     await self.event_bus.emit(
                         run.id,
                         EventType.TRACE,
@@ -264,6 +287,10 @@ class AutonomousAgentLoop:
                     )
                     break
 
+                await self._term_meta(
+                    run,
+                    f"Coding Agent applied {len(edited_paths)} edit(s): {', '.join(edited_paths)} ({code_ms:.0f}ms)",
+                )
                 await self.event_bus.emit(
                     run.id,
                     EventType.TRACE,
@@ -290,6 +317,11 @@ class AutonomousAgentLoop:
                 test_res = await self.tester.execute_tests(tools, run.test_command, on_output=_stream_terminal)
                 last_test_output = f"EXIT_CODE={test_res.exit_code}\n{test_res.stdout}\n{test_res.stderr}"
                 tests_passed = test_res.exit_code == 0
+                await self._term_meta(
+                    run,
+                    f"Testing Agent (Iteration {iteration}): {'PASSED' if tests_passed else 'FAILED'} "
+                    f"(exit={test_res.exit_code}, {test_res.duration_ms:.0f}ms)",
+                )
 
                 await self.event_bus.emit(
                     run.id,
@@ -322,6 +354,7 @@ class AutonomousAgentLoop:
                     role_updates={"TESTING_AGENT": "failed", "REVIEW_AGENT": "running"},
                 )
 
+            await self._term_meta(run, "Review Agent: inspecting unified git diff and test evidence...")
             t_review = time.perf_counter()
             review_report, diff_text, files_changed, lines_added, lines_removed = await self.reviewer.review(
                 tools=tools,
@@ -330,6 +363,10 @@ class AutonomousAgentLoop:
                 tests_passed=tests_passed,
             )
             review_ms = round((time.perf_counter() - t_review) * 1000.0, 2)
+            await self._term_meta(
+                run,
+                f"Review Agent verdict: {review_report.status} ({files_changed} file(s), +{lines_added}/-{lines_removed}, {review_ms:.0f}ms)",
+            )
 
             run.patch_diff = diff_text
             run.files_changed = files_changed
@@ -378,6 +415,7 @@ class AutonomousAgentLoop:
                         RunStatus.AWAITING_APPROVAL,
                         role_updates={"REVIEW_AGENT": "completed"},
                     )
+                    await self._term_meta(run, "Paused at Human Approval Gate — artifacts ready for inspection.")
                 else:
                     run.completed_at = utc_now_iso()
                     await self._set_phase(
@@ -405,16 +443,19 @@ class AutonomousAgentLoop:
         except asyncio.CancelledError:
             run.error = "Run cancelled by user."
             run.completed_at = utc_now_iso()
+            await self._term_meta(run, "Run cancelled by user.")
             await self._set_phase(run, AgentPhase.FAILED, RunStatus.CANCELLED)
             raise
         except Exception as exc:
-            run.error = str(exc)
+            err_msg = str(exc).strip() or f"{type(exc).__name__}: unexpected execution failure"
+            run.error = err_msg
             run.completed_at = utc_now_iso()
+            await self._term_meta(run, f"Execution error: {err_msg}")
             await self.event_bus.emit(
                 run.id,
                 EventType.TRACE,
                 AgentPhase.FAILED,
-                {"step": "Execution error", "detail": str(exc), "duration_ms": 0, "ok": False},
+                {"step": "Execution error", "detail": err_msg, "duration_ms": 0, "ok": False},
             )
             await self._set_phase(run, AgentPhase.FAILED, RunStatus.FAILED)
         finally:

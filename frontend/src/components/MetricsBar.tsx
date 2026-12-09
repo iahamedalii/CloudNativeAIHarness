@@ -7,6 +7,15 @@ interface Props {
 }
 
 export const MetricsBar: React.FC<Props> = ({ metrics }) => {
+  const dbLabel = metrics?.database_backend === "postgresql" ? "PG" : "SQLite";
+  const qLabel = metrics?.queue_backend === "redis" ? "Redis" : "Mem";
+  const workerLabel =
+    metrics && metrics.active_workers > 0
+      ? `${metrics.active_workers}W`
+      : metrics?.execution_mode === "worker"
+      ? "0W"
+      : "inline";
+
   const items = [
     {
       label: "Agents",
@@ -42,9 +51,9 @@ export const MetricsBar: React.FC<Props> = ({ metrics }) => {
       accent: "text-amber-400",
     },
     {
-      label: "Runtime",
-      value: metrics ? metrics.sandbox_driver.toUpperCase() : "—",
-      sub: metrics ? metrics.llm_provider : "",
+      label: "Cluster Stack",
+      value: metrics ? `${dbLabel} + ${qLabel} · ${workerLabel}` : "—",
+      sub: metrics ? `${metrics.sandbox_driver} · ${metrics.llm_provider}` : "",
       icon: Layers,
       accent: "text-sky-400",
     },
@@ -64,7 +73,7 @@ export const MetricsBar: React.FC<Props> = ({ metrics }) => {
                 {c.label}
               </div>
               <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span className="text-sm font-semibold text-slate-100">{c.value}</span>
+                <span className="text-sm font-semibold text-slate-100 truncate">{c.value}</span>
                 {c.sub && <span className="text-[11px] text-slate-500 truncate">{c.sub}</span>}
               </div>
             </div>

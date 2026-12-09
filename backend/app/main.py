@@ -1,4 +1,4 @@
-"""FastAPI entrypoint exposing REST control endpoints, ZIP uploads, artifacts, approval gates, and SSE."""
+"""FastAPI entrypoint exposing REST control endpoints, ZIP uploads, artifacts, workers, approval gates, and SSE."""
 
 from __future__ import annotations
 
@@ -19,8 +19,10 @@ from app.models import (
     StreamEvent,
     TaskCreateRequest,
     ToolAuditRecord,
+    WorkerInfo,
 )
 from app.orchestrator.manager import OrchestratorManager
+from app.queue import TaskQueue
 from app.streaming.event_bus import EventBus
 
 DEMO_FIVE_AGENT_TASKS: list[TaskCreateRequest] = [
@@ -58,18 +60,21 @@ DEMO_FIVE_AGENT_TASKS: list[TaskCreateRequest] = [
 
 
 def create_app() -> FastAPI:
-    db = Database(settings.db_path)
-    event_bus = EventBus(db)
-    orchestrator = OrchestratorManager(settings, db, event_bus)
+    db = Database(settings.db_path, database_url=settings.database_url)
+    event_bus = EventBus(db, redis_url=settings.redis_url)
+    task_queue = TaskQueue(redis_url=settings.redis_url)
+    orchestrator = OrchestratorManager(settings, db, event_bus, task_queue=task_queue)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await orchestrator.initialize()
         yield
+        await event_bus.close()
+        await task_queue.close()
 
     app = FastAPI(
         title="Cloud-Native AI Coding Harness",
-        version="2.1.0-phase2",
+        version="3.0.0-phase3",
         lifespan=lifespan,
     )
 
@@ -83,21 +88,29 @@ def create_app() -> FastAPI:
 
     app.state.db = db
     app.state.event_bus = event_bus
+    app.state.task_queue = task_queue
     app.state.orchestrator = orchestrator
 
     @app.get("/api/health")
     async def health() -> dict[str, str | int]:
         return {
             "status": "ok",
-            "version": "phase-2",
+            "version": "phase-3",
             "sandbox_driver": orchestrator.active_driver_name,
             "llm_provider": settings.llm_provider,
+            "database_backend": db.backend_name,
+            "queue_backend": task_queue.backend_name,
+            "execution_mode": settings.execution_mode,
             "max_concurrent_agents": settings.max_concurrent_agents,
         }
 
     @app.get("/api/metrics", response_model=HarnessMetrics)
     async def metrics() -> HarnessMetrics:
         return await orchestrator.get_metrics()
+
+    @app.get("/api/workers", response_model=list[WorkerInfo])
+    async def list_workers() -> list[WorkerInfo]:
+        return await orchestrator.list_workers()
 
     @app.get("/api/runs", response_model=list[AgentRun])
     async def list_runs(limit: int = 100) -> list[AgentRun]:

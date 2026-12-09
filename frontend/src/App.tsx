@@ -335,8 +335,9 @@ export default function App() {
                       {selectedRun.title}
                     </h2>
                     <p className="text-[11px] text-slate-400 truncate mt-0.5 font-mono">
-                      {selectedRun.repo_url} • sandbox:{selectedRun.sandbox_id || "pending"} • iter{" "}
-                      {selectedRun.iteration}/{selectedRun.max_iterations}
+                      {selectedRun.repo_url} • worker:{selectedRun.worker_id || "queued"} • sandbox:
+                      {selectedRun.sandbox_id || "pending"} • iter {selectedRun.iteration}/
+                      {selectedRun.max_iterations}
                     </p>
                   </div>
 
@@ -430,7 +431,9 @@ export default function App() {
               <div className="flex-1 min-h-0 overflow-hidden">
                 {activeTab === "trace" && <TracePanel events={events} />}
                 {activeTab === "reasoning" && <ReasoningPanel events={events} />}
-                {activeTab === "terminal" && <TerminalPanel events={events} />}
+                {activeTab === "terminal" && (
+                  <TerminalPanel run={selectedRun} events={events} />
+                )}
                 {activeTab === "diff" && <DiffPanel run={selectedRun} liveDiff={liveDiff} />}
                 {activeTab === "review" && (
                   <ReviewPanel

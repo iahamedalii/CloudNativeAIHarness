@@ -8,6 +8,30 @@ services:
     command: ["echo", "Sandbox image ready"]
     restart: "no"
 
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-harness}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-harness}
+      - POSTGRES_DB=${POSTGRES_DB:-harness}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-harness} -d ${POSTGRES_DB:-harness}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   backend:
     build:
       context: ./backend
@@ -22,19 +46,63 @@ services:
       - SANDBOX_DRIVER=${SANDBOX_DRIVER:-docker}
       - SANDBOX_IMAGE=coding-harness-sandbox:latest
       - LLM_PROVIDER=${LLM_PROVIDER:-demo}
+      - EXECUTION_MODE=${EXECUTION_MODE:-worker}
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-harness}
+      - REDIS_URL=redis://redis:6379/0
       - CACHE_DIR=/data/cache
-      - WORKSPACE_ROOT=/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces
+      - WORKSPACE_ROOT=${HOST_WORKSPACE_ROOT:-/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces}
       - DB_PATH=/data/harness.db
       - SAMPLE_REPO_PATH=/app/sample_repo
     volumes:
-      # Mount Docker socket so the orchestrator can spawn isolated sibling sandbox containers
+      # Mount Docker socket + 1:1 host workspace path for sibling sandbox containers
       - /var/run/docker.sock:/var/run/docker.sock
       - harness_data:/data
-      - /home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces:/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces
+      - ${HOST_WORKSPACE_ROOT:-/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces}:${HOST_WORKSPACE_ROOT:-/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces}
       - ./sample_repo:/app/sample_repo:ro
     depends_on:
       sandbox-image:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Scalable stateless worker pool (scale with: docker compose up -d --scale worker=3)
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    deploy:
+      replicas: 2
+    env_file:
+      - .env
+    environment:
+      - MAX_CONCURRENT_AGENTS=${MAX_CONCURRENT_AGENTS:-5}
+      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-3}
+      - SANDBOX_DRIVER=${SANDBOX_DRIVER:-docker}
+      - SANDBOX_IMAGE=coding-harness-sandbox:latest
+      - LLM_PROVIDER=${LLM_PROVIDER:-demo}
+      - EXECUTION_MODE=worker
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-harness}
+      - REDIS_URL=redis://redis:6379/0
+      - CACHE_DIR=/data/cache
+      - WORKSPACE_ROOT=${HOST_WORKSPACE_ROOT:-/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces}
+      - DB_PATH=/data/harness.db
+      - SAMPLE_REPO_PATH=/app/sample_repo
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - harness_data:/data
+      - ${HOST_WORKSPACE_ROOT:-/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces}:${HOST_WORKSPACE_ROOT:-/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces}
+      - ./sample_repo:/app/sample_repo:ro
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   frontend:
     build:
@@ -50,3 +118,4 @@ services:
 
 volumes:
   harness_data:
+  postgres_data:
