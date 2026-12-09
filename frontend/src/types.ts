@@ -65,6 +65,10 @@ export interface AgentRun {
   iteration: number;
   max_iterations: number;
   require_approval: boolean;
+  parent_run_id: string | null;
+  is_fanout_parent: boolean;
+  subtask_ids: string[];
+  max_subtasks: number;
   sandbox_driver: string;
   sandbox_id: string;
   worker_id: string;
@@ -122,4 +126,6 @@ export interface TaskCreatePayload {
   test_command: string;
   branch: string;
   require_approval?: boolean;
+  fanout?: boolean;
+  max_subtasks?: number;
 }

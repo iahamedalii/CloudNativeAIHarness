@@ -1,4 +1,4 @@
-"""Orchestrator managing task submission, distributed Redis dispatch or inline execution, artifacts, and approval gates."""
+"""Orchestrator managing task submission, Planner Fan-Out, distributed Redis dispatch or inline execution, artifacts, and approval gates."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from typing import Optional
 
+from app.agent.fanout import FanoutCoordinator
 from app.agent.llm import LLMClient
 from app.agent.loop import AutonomousAgentLoop
 from app.artifacts import ArtifactManager
@@ -80,6 +81,8 @@ class OrchestratorManager:
             phase=AgentPhase.QUEUED,
             max_iterations=req.max_iterations or self.cfg.max_agent_iterations,
             require_approval=req.require_approval,
+            is_fanout_parent=req.fanout,
+            max_subtasks=min(3, max(2, req.max_subtasks)),
             sandbox_driver=self._driver.name,
         )
         await self._persist_run(run)
@@ -90,21 +93,38 @@ class OrchestratorManager:
             {
                 "status": RunStatus.QUEUED.value,
                 "phase": AgentPhase.QUEUED.value,
+                "is_fanout_parent": run.is_fanout_parent,
                 "role_states": run.role_states,
             },
         )
 
         if self.cfg.execution_mode == "worker":
-            # Distributed mode: hand off to Redis queue for external worker containers
             await self.task_queue.enqueue(run_id)
             return run
 
-        # Inline mode: execute locally inside the FastAPI process (used in unit tests / dev without Redis)
-        self._queued_run_ids.add(run_id)
-        task = asyncio.create_task(self._run_with_concurrency_limit(run), name=f"agent-{run_id}")
-        self._tasks[run_id] = task
-        task.add_done_callback(lambda _t, rid=run_id: self._tasks.pop(rid, None))
+        self._spawn_inline_task(run)
         return run
+
+    def _spawn_inline_task(self, run: AgentRun) -> None:
+        self._queued_run_ids.add(run.id)
+        task = asyncio.create_task(self._run_with_concurrency_limit(run), name=f"agent-{run.id}")
+        self._tasks[run.id] = task
+        task.add_done_callback(lambda _t, rid=run.id: self._tasks.pop(rid, None))
+
+    async def _enqueue_inline_child(self, child: AgentRun) -> None:
+        await self._persist_run(child)
+        await self.event_bus.emit(
+            child.id,
+            EventType.RUN_STATUS,
+            AgentPhase.QUEUED,
+            {
+                "status": RunStatus.QUEUED.value,
+                "phase": AgentPhase.QUEUED.value,
+                "parent_run_id": child.parent_run_id,
+                "role_states": child.role_states,
+            },
+        )
+        self._spawn_inline_task(child)
 
     async def submit_batch(self, tasks: list[TaskCreateRequest]) -> list[AgentRun]:
         runs: list[AgentRun] = []
@@ -113,6 +133,29 @@ class OrchestratorManager:
         return runs
 
     async def _run_with_concurrency_limit(self, run: AgentRun) -> AgentRun:
+        if run.is_fanout_parent:
+            coordinator = FanoutCoordinator(
+                cfg=self.cfg,
+                db=self.db,
+                repo_cache=self.repo_cache,
+                artifacts=self.artifacts,
+                sandbox_driver=self._driver,
+                llm_client=self.llm_client,
+                event_bus=self.event_bus,
+                persist_run=self._persist_run,
+                enqueue_child=self._enqueue_inline_child,
+            )
+            self._queued_run_ids.discard(run.id)
+            self._active_run_ids.add(run.id)
+            run.worker_id = "inline-coordinator"
+            try:
+                return await asyncio.wait_for(
+                    coordinator.execute(run),
+                    timeout=self.cfg.agent_timeout_seconds,
+                )
+            finally:
+                self._active_run_ids.discard(run.id)
+
         loop_runner = AutonomousAgentLoop(
             cfg=self.cfg,
             db=self.db,
@@ -134,6 +177,9 @@ class OrchestratorManager:
                         timeout=self.cfg.agent_timeout_seconds,
                     )
                 except asyncio.TimeoutError:
+                    for k, v in list(run.role_states.items()):
+                        if v == "running":
+                            run.role_states[k] = "failed"
                     run.error = f"Agent timed out after {self.cfg.agent_timeout_seconds}s"
                     run.status = RunStatus.FAILED
                     run.phase = AgentPhase.FAILED
@@ -228,7 +274,7 @@ class OrchestratorManager:
         return await self.task_queue.list_active_workers()
 
     async def wait_all(self) -> None:
-        if self._tasks:
+        while self._tasks:
             await asyncio.gather(*list(self._tasks.values()), return_exceptions=True)
 
     async def get_metrics(self) -> HarnessMetrics:
@@ -261,7 +307,9 @@ class OrchestratorManager:
             active_agents = db_active
             queued_tasks = db_queued
             effective_capacity = (
-                sum(w.concurrency for w in workers) if workers else self.cfg.max_concurrent_agents
+                min(self.cfg.max_concurrent_agents, sum(w.concurrency for w in workers))
+                if workers
+                else self.cfg.max_concurrent_agents
             )
         else:
             active_agents = len(self._active_run_ids)

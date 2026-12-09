@@ -90,6 +90,108 @@ REVIEW_GEMINI_SCHEMA: dict[str, Any] = {
 }
 
 
+PLANNER_SYSTEM_PROMPT = """You are a Principal Distributed Systems Planner Agent.
+Given a repository file tree and a single software engineering request, decompose it into
+2 to 3 INDEPENDENT, NON-OVERLAPPING subtasks that can execute in parallel in separate sandboxes
+without causing Git merge conflicts (each subtask must edit different source files).
+
+CRITICAL RULES:
+- Every subtask `prompt` MUST explicitly preserve the exact file paths and function/class names from the user request.
+- Every subtask `test_command` MUST use the exact runner syntax from DEFAULT TEST COMMAND and reference ONLY test files that actually exist in REPOSITORY FILES (e.g., `python3 -m unittest tests/test_scheduler.py -v`).
+
+Respond ONLY with a valid JSON object matching this schema:
+{
+  "subtasks": [
+    {
+      "title": "Short subtask title naming the target module",
+      "prompt": "Detailed instructions with exact file path and function names",
+      "test_command": "Exact targeted test command using an existing test file"
+    }
+  ]
+}
+"""
+
+PLANNER_GEMINI_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "subtasks": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "title": {"type": "STRING"},
+                    "prompt": {"type": "STRING"},
+                    "test_command": {"type": "STRING"},
+                },
+                "required": ["title", "prompt", "test_command"],
+            },
+        }
+    },
+    "required": ["subtasks"],
+}
+
+
+# Lightweight non-blocking Redis cluster pacer so multiple worker containers
+# stagger Gemini bursts slightly without ever locking or starving sibling runs.
+_REDIS_PACER_CLIENT: Any = None
+
+
+async def _acquire_cluster_pace_slot(redis_url: str, interval_ms: int = 900) -> None:
+    """Stagger initial LLM burst across workers via Redis SET NX PX (capped at ~5s wait)."""
+    if not redis_url:
+        return
+    global _REDIS_PACER_CLIENT
+    try:
+        if _REDIS_PACER_CLIENT is None:
+            import redis  # type: ignore
+            _REDIS_PACER_CLIENT = redis.Redis.from_url(
+                redis_url, decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5
+            )
+        for _ in range(8):
+            acquired = await asyncio.to_thread(
+                _REDIS_PACER_CLIENT.set, "harness:llm:pace", "1", nx=True, px=interval_ms
+            )
+            if acquired:
+                return
+            await asyncio.sleep(0.45 + random.uniform(0.05, 0.25))
+    except Exception:
+        return
+
+
+def _parse_retry_after_seconds(resp: httpx.Response, fallback: float) -> float:
+    """Extract wait duration from Retry-After header or Gemini JSON error body."""
+    header = resp.headers.get("retry-after")
+    if header:
+        try:
+            return max(1.0, float(header))
+        except ValueError:
+            pass
+    try:
+        text = resp.text or ""
+        # Matches Gemini's `"retryDelay": "38s"` or `"Please retry in 38.4s."`
+        m = re.search(r'(?:retryDelay"\s*:\s*"|retry in\s+)(\d+(?:\.\d+)?)s', text, re.IGNORECASE)
+        if m:
+            return max(1.0, float(m.group(1)))
+    except Exception:
+        pass
+    return fallback
+
+
+def _extract_provider_error(resp: httpx.Response) -> tuple[str, bool]:
+    """Return (concise_message, is_daily_quota_exhausted)."""
+    try:
+        data = resp.json()
+        msg = str((data.get("error") or {}).get("message") or "").strip()
+    except Exception:
+        msg = (resp.text or "").strip()[:300]
+    lower = msg.lower()
+    is_daily = any(
+        tok in lower
+        for tok in ("perday", "per day", "daily", "limit: 0", "quota exceeded for metric")
+    ) and "perminute" not in lower and "per minute" not in lower
+    return (msg[:320] if msg else f"HTTP {resp.status_code}"), is_daily
+
+
 class LLMClient:
     def __init__(self, cfg: Settings):
         self.cfg = cfg
@@ -121,6 +223,99 @@ class LLMClient:
                     await asyncio.sleep(0.5)
                     continue
         raise RuntimeError(f"LLM returned malformed JSON twice: {last_err}")
+
+    async def plan_subtasks(
+        self,
+        task_prompt: str,
+        file_tree: list[str],
+        default_test_command: str,
+        max_subtasks: int = 2,
+    ) -> list[dict[str, str]]:
+        """Decompose 1 task prompt into 2-3 independent non-overlapping subtasks."""
+        cap = max(2, min(3, max_subtasks))
+        user_msg = (
+            f"USER REQUEST:\n{task_prompt}\n\n"
+            f"MAX SUBTASKS: {cap}\n"
+            f"DEFAULT TEST COMMAND: {default_test_command}\n\n"
+            f"REPOSITORY FILES:\n" + "\n".join(f"- {f}" for f in file_tree[:120])
+        )
+        raw = await self._dispatch_json_completion(
+            PLANNER_SYSTEM_PROMPT, user_msg, gemini_schema=PLANNER_GEMINI_SCHEMA
+        )
+        if raw is None:
+            return self._demo_plan_subtasks(task_prompt, default_test_command, cap)
+        try:
+            data = self._clean_json(raw)
+            subs = [
+                {
+                    "title": str(s["title"])[:100],
+                    "prompt": str(s["prompt"]),
+                    "test_command": str(s.get("test_command") or default_test_command),
+                }
+                for s in data.get("subtasks", [])
+                if s.get("title") and s.get("prompt")
+            ][:cap]
+            if len(subs) >= 2:
+                return subs
+        except Exception:
+            pass
+        return self._demo_plan_subtasks(task_prompt, default_test_command, cap)
+
+    @staticmethod
+    def _demo_plan_subtasks(
+        task_prompt: str, default_test_command: str, max_subtasks: int = 2
+    ) -> list[dict[str, str]]:
+        lower = task_prompt.lower()
+        catalog = [
+            (
+                ["calculator", "compound", "safe_divide"],
+                {
+                    "title": "Fix calculator module",
+                    "prompt": "Fix compound_interest and safe_divide in src/calculator.py so test_calculator.py passes.",
+                    "test_command": "python3 -m unittest tests/test_calculator.py -v",
+                },
+            ),
+            (
+                ["rate_limiter", "sliding", "limiter"],
+                {
+                    "title": "Fix rate limiter module",
+                    "prompt": "Fix the off-by-one limit and cutoff eviction in src/rate_limiter.py so test_rate_limiter.py passes.",
+                    "test_command": "python3 -m unittest tests/test_rate_limiter.py -v",
+                },
+            ),
+            (
+                ["lru", "cache"],
+                {
+                    "title": "Fix LRU cache module",
+                    "prompt": "Fix LRUCache.get recency update and eviction order in src/cache.py so test_cache.py passes.",
+                    "test_command": "python3 -m unittest tests/test_cache.py -v",
+                },
+            ),
+            (
+                ["csv", "parser", "quoted"],
+                {
+                    "title": "Fix CSV parser module",
+                    "prompt": "Fix parse_csv_line in src/parser.py to handle double-quoted commas so test_parser.py passes.",
+                    "test_command": "python3 -m unittest tests/test_parser.py -v",
+                },
+            ),
+            (
+                ["scheduler", "interval", "merge"],
+                {
+                    "title": "Fix interval scheduler module",
+                    "prompt": "Fix merge_intervals in src/scheduler.py to sort unsorted inputs and merge touching intervals so test_scheduler.py passes.",
+                    "test_command": "python3 -m unittest tests/test_scheduler.py -v",
+                },
+            ),
+        ]
+        matched = [spec for keys, spec in catalog if any(k in lower for k in keys)]
+        if len(matched) < 2:
+            for _, spec in catalog:
+                if spec not in matched:
+                    matched.append(spec)
+                if len(matched) >= max_subtasks:
+                    break
+        return matched[:max_subtasks]
 
     async def review_patch(
         self,
@@ -189,9 +384,11 @@ class LLMClient:
         headers: dict[str, str] | None = None,
         max_retries: int = 4,
         timeout_s: float = 45.0,
+        max_wait_s: float = 45.0,
+        fast_fail_on_429: bool = False,
     ) -> dict[str, Any]:
         """POST JSON with jittered exponential backoff on HTTP 429/503 and transient timeouts."""
-        delay = 1.5
+        delay = 2.0
         last_exc: Exception | None = None
         async with httpx.AsyncClient(timeout=timeout_s) as client:
             for attempt in range(max_retries + 1):
@@ -200,22 +397,36 @@ class LLMClient:
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
                     last_exc = exc
                     if attempt < max_retries:
-                        await asyncio.sleep(min(delay + random.uniform(0.2, 1.0), 12.0))
+                        await asyncio.sleep(min(delay + random.uniform(0.3, 1.2), 15.0))
                         delay *= 1.8
                         continue
-                    raise RuntimeError(f"LLM request timed out/failed after {max_retries + 1} attempts ({type(exc).__name__})") from exc
+                    raise RuntimeError(
+                        f"LLM request timed out/failed after {max_retries + 1} attempts ({type(exc).__name__})"
+                    ) from exc
 
-                if resp.status_code in {429, 503} and attempt < max_retries:
-                    retry_after = resp.headers.get("retry-after")
-                    wait_s = (
-                        float(retry_after)
-                        if retry_after and retry_after.replace(".", "", 1).isdigit()
-                        else delay
-                    )
-                    await asyncio.sleep(min(wait_s + random.uniform(0.2, 1.2), 20.0))
+                if resp.status_code == 429:
+                    err_msg, is_daily = _extract_provider_error(resp)
+                    if is_daily:
+                        raise RuntimeError(
+                            f"LLM daily free-tier quota exhausted (429): {err_msg}"
+                        )
+                    if fast_fail_on_429 or attempt >= max_retries:
+                        raise RuntimeError(f"LLM rate limit exceeded (429): {err_msg}")
+                    wait_s = _parse_retry_after_seconds(resp, fallback=delay * 2.0)
+                    jitter = random.uniform(0.5, 2.0)
+                    await asyncio.sleep(min(wait_s + jitter, max_wait_s))
+                    delay = min(delay * 2.0, 20.0)
+                    continue
+
+                if resp.status_code == 503 and attempt < max_retries:
+                    wait_s = _parse_retry_after_seconds(resp, fallback=delay)
+                    await asyncio.sleep(min(wait_s + random.uniform(0.3, 1.2), 15.0))
                     delay *= 1.8
                     continue
-                resp.raise_for_status()
+
+                if resp.status_code >= 400:
+                    err_msg, _ = _extract_provider_error(resp)
+                    raise RuntimeError(f"LLM API error ({resp.status_code}): {err_msg}")
                 return resp.json()
         raise RuntimeError(f"Exceeded maximum retries calling LLM provider ({last_exc or '503/429'}).")
 
@@ -297,46 +508,44 @@ class LLMClient:
         payload = await self._post_with_retry(url, body, headers=headers)
         return payload["choices"][0]["message"]["content"]
 
-    async def _call_gemini(self, system_prompt: str, user_msg: str, response_schema: dict[str, Any] | None = None) -> str:
+    async def _call_gemini(
+        self,
+        system_prompt: str,
+        user_msg: str,
+        response_schema: dict[str, Any] | None = None,
+    ) -> str:
         headers = {"x-goog-api-key": self.cfg.gemini_api_key}
-        models_to_try = [self.cfg.gemini_model]
-        if self.cfg.gemini_model != "gemini-flash-latest":
-            models_to_try.append("gemini-flash-latest")
+        model_name = self.cfg.gemini_model or "gemini-2.5-flash"
+        await _acquire_cluster_pace_slot(self.cfg.redis_url, interval_ms=1200)
 
-        last_err: Exception | None = None
-        for idx, model_name in enumerate(models_to_try):
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model_name}:generateContent"
-            )
-            gen_cfg: dict[str, Any] = {
-                "temperature": 0.1,
-                "responseMimeType": "application/json",
-            }
-            if response_schema is not None:
-                gen_cfg["responseSchema"] = response_schema
-            # Disable heavy hidden thinking tokens on Gemini 2.5 Flash for 5x faster structured JSON
-            if "2.5-flash" in model_name:
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent"
+        )
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+        }
+        if response_schema is not None:
+            gen_cfg["responseSchema"] = response_schema
+        if "2.5-flash" in model_name:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
-            body = {
-                "system_instruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
-                "generationConfig": gen_cfg,
-            }
-            try:
-                payload = await self._post_with_retry(
-                    url,
-                    body,
-                    headers=headers,
-                    max_retries=2 if idx == 0 and len(models_to_try) > 1 else 3,
-                    timeout_s=45.0,
-                )
-                return payload["candidates"][0]["content"]["parts"][0]["text"]
-            except Exception as exc:
-                last_err = exc
-                continue
-        raise RuntimeError(str(last_err) or f"Gemini request failed ({type(last_err).__name__})")
+        body = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+            "generationConfig": gen_cfg,
+        }
+        payload = await self._post_with_retry(
+            url,
+            body,
+            headers=headers,
+            max_retries=2,
+            timeout_s=45.0,
+            max_wait_s=30.0,
+            fast_fail_on_429=False,
+        )
+        return payload["candidates"][0]["content"]["parts"][0]["text"]
 
     async def _call_anthropic(self, system_prompt: str, user_msg: str) -> str:
         url = "https://api.anthropic.com/v1/messages"

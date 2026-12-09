@@ -29,7 +29,7 @@ class RepositoryContext:
 class RepositoryAnalystAgent:
     role = AgentRole.REPOSITORY_ANALYST
 
-    async def analyze(self, tools: ToolRegistry, task_prompt: str, max_files: int = 4) -> RepositoryContext:
+    async def analyze(self, tools: ToolRegistry, task_prompt: str, max_files: int = 8) -> RepositoryContext:
         file_tree = await tools.list_files(self.role)
         languages = self._detect_languages(file_tree)
         config_files = [
@@ -56,6 +56,58 @@ class RepositoryAnalystAgent:
             file_contents=file_contents,
             summary=summary,
         )
+
+    @staticmethod
+    def detect_test_command(
+        file_tree: list[str],
+        package_json_text: str | None = None,
+        makefile_text: str | None = None,
+    ) -> str:
+        """Auto-detect one or more test commands (chained with && for polyglot repos)."""
+        commands: list[str] = []
+        lower_files = {f.lower() for f in file_tree}
+
+        has_py = any(f.endswith(".py") for f in file_tree)
+        has_py_tests = any(
+            (
+                f.startswith("tests/")
+                or "/tests/" in f
+                or f.rsplit("/", 1)[-1].startswith("test_")
+                or f.endswith("_test.py")
+            )
+            and f.endswith(".py")
+            for f in file_tree
+        )
+        if has_py_tests:
+            uses_pytest = any(
+                name in lower_files for name in ("pytest.ini", "pyproject.toml", "conftest.py")
+            )
+            if uses_pytest:
+                commands.append("pytest -q")
+            elif any(f.startswith("tests/") and f.endswith(".py") for f in file_tree):
+                commands.append("python3 -m unittest discover -s tests -v")
+            else:
+                commands.append("python3 -m unittest discover -v")
+
+        if "package.json" in lower_files and package_json_text:
+            try:
+                import json as _json
+                pkg = _json.loads(package_json_text)
+                test_script = str((pkg.get("scripts") or {}).get("test", "")).strip()
+                if test_script and "no test specified" not in test_script.lower():
+                    commands.append("npm test")
+            except Exception:
+                pass
+
+        if not commands and "makefile" in lower_files and makefile_text:
+            if any(line.startswith("test:") for line in makefile_text.splitlines()):
+                commands.append("make test")
+
+        if commands:
+            return " && ".join(commands)
+        if has_py:
+            return "python3 -m compileall -q ."
+        return "echo 'No automated test suite detected; syntax check skipped'"
 
     @staticmethod
     def _detect_languages(file_tree: list[str]) -> list[str]:

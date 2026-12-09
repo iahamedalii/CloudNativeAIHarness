@@ -1,4 +1,4 @@
-"""Pydantic domain models for runs, 4 specialized agent roles, tool audit logs, workers, and SSE events."""
+"""Pydantic domain models for runs, 4 specialized agent roles, fan-out subtasks, tool audit logs, workers, and SSE events."""
 
 from __future__ import annotations
 
@@ -64,14 +64,24 @@ class TaskCreateRequest(BaseModel):
     )
     prompt: str = Field(..., min_length=3, description="Issue or feature instructions for the coding agent")
     test_command: str = Field(
-        default="python3 -m unittest discover -s tests -v",
-        description="Command executed inside the sandbox to validate changes",
+        default="",
+        description="Optional test command(s) chained with &&; leave blank to auto-detect from repository",
     )
     branch: str = Field(default="main", description="Target branch to check out")
     max_iterations: Optional[int] = Field(default=None, ge=1, le=6)
     require_approval: bool = Field(
         default=True,
         description="Pause in AWAITING_APPROVAL after Review Agent so the user approves before final delivery",
+    )
+    fanout: bool = Field(
+        default=False,
+        description="Decompose this task into 2-3 parallel subtasks executed concurrently across workers",
+    )
+    max_subtasks: int = Field(
+        default=2,
+        ge=2,
+        le=3,
+        description="Maximum parallel subtasks when fanout=True (capped at 3)",
     )
 
 
@@ -133,6 +143,10 @@ class AgentRun(BaseModel):
     iteration: int = 0
     max_iterations: int = 3
     require_approval: bool = True
+    parent_run_id: Optional[str] = None
+    is_fanout_parent: bool = False
+    subtask_ids: list[str] = Field(default_factory=list)
+    max_subtasks: int = 2
     sandbox_driver: str = ""
     sandbox_id: str = ""
     worker_id: str = ""

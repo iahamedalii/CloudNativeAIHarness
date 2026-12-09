@@ -45,8 +45,11 @@ export const api = {
     }
     return res.json() as Promise<AgentRun>;
   },
-  launchDemoFive: () =>
-    jsonFetch<AgentRun[]>("/api/demo/launch-5-agents", { method: "POST" }),
+  launchDemoAgents: (count?: number) =>
+    jsonFetch<AgentRun[]>(
+      count ? `/api/demo/launch-agents?count=${count}` : "/api/demo/launch-agents",
+      { method: "POST" }
+    ),
   approveRun: (id: string) =>
     jsonFetch<AgentRun>(`/api/runs/${id}/approve`, { method: "POST" }),
   rejectRun: (id: string, reason = "Rejected by user during review.") =>

@@ -2,18 +2,45 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Custom sleek dark scrollbar */
+html {
+  font-size: 17px;
+}
+
+body {
+  background-color: #f6f5f1;
+  color: #18181b;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+html.dark body {
+  background-color: #111317;
+  color: #f4f4f5;
+}
+
+/* Clean editorial scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #0f172a;
+  background: #f0eee8;
 }
 ::-webkit-scrollbar-thumb {
-  background: #334155;
+  background: #cfcabd;
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: #aba597;
+}
+
+html.dark ::-webkit-scrollbar-track {
+  background: #16181d;
+}
+html.dark ::-webkit-scrollbar-thumb {
+  background: #343842;
+}
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #4b505e;
 }

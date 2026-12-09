@@ -18,11 +18,11 @@ export const MetricsBar: React.FC<Props> = ({ metrics }) => {
 
   const items = [
     {
-      label: "Agents",
-      value: metrics ? `${metrics.active_agents}/${metrics.max_concurrent_agents}` : "—",
+      label: "Concurrent Agents",
+      value: metrics ? `${metrics.active_agents} / ${metrics.max_concurrent_agents}` : "—",
       sub: metrics ? `${metrics.queued_tasks} queued` : "",
       icon: Cpu,
-      accent: "text-cyan-400",
+      accent: "text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-500/15",
     },
     {
       label: "Avg Startup",
@@ -30,16 +30,16 @@ export const MetricsBar: React.FC<Props> = ({ metrics }) => {
         metrics && metrics.avg_startup_ms > 0
           ? `${(metrics.avg_startup_ms / 1000).toFixed(2)}s`
           : "—",
-      sub: metrics ? `${metrics.under_5s_rate}% <5s` : "",
+      sub: metrics ? `${metrics.under_5s_rate}% <5s SLA` : "",
       icon: Zap,
-      accent: "text-emerald-400",
+      accent: "text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-500/15",
     },
     {
       label: "Repo Cache",
       value: metrics ? `${metrics.cache_hit_rate}%` : "—",
       sub: "bare mirror",
       icon: Database,
-      accent: "text-violet-400",
+      accent: "text-stone-700 dark:text-zinc-300 bg-stone-100 dark:bg-[#252932]",
     },
     {
       label: "Approved / Pending",
@@ -48,36 +48,44 @@ export const MetricsBar: React.FC<Props> = ({ metrics }) => {
         : "—",
       sub: metrics ? `${metrics.failed_runs} failed` : "",
       icon: CheckCircle2,
-      accent: "text-amber-400",
+      accent: "text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-500/15",
     },
     {
       label: "Cluster Stack",
       value: metrics ? `${dbLabel} + ${qLabel} · ${workerLabel}` : "—",
       sub: metrics ? `${metrics.sandbox_driver} · ${metrics.llm_provider}` : "",
       icon: Layers,
-      accent: "text-sky-400",
+      accent: "text-stone-700 dark:text-zinc-300 bg-stone-100 dark:bg-[#252932]",
     },
   ];
 
   return (
-    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
       {items.map((c) => {
         const Icon = c.icon;
         return (
           <div
             key={c.label}
-            className="bg-slate-900/80 border border-slate-800/90 rounded-lg px-3 py-2 flex items-center justify-between gap-2"
+            className="bg-white dark:bg-[#181a20] border border-[#e4e1d8] dark:border-[#262a32] rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2"
           >
             <div className="min-w-0">
-              <div className="text-[10px] uppercase tracking-wider text-slate-400 truncate">
+              <div className="text-xs font-medium text-[#64615a] dark:text-zinc-400 truncate">
                 {c.label}
               </div>
               <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span className="text-sm font-semibold text-slate-100 truncate">{c.value}</span>
-                {c.sub && <span className="text-[11px] text-slate-500 truncate">{c.sub}</span>}
+                <span className="text-sm font-semibold text-[#18181b] dark:text-zinc-100 truncate">
+                  {c.value}
+                </span>
+                {c.sub && (
+                  <span className="text-xs font-mono text-[#7c7970] dark:text-zinc-400 truncate">
+                    {c.sub}
+                  </span>
+                )}
               </div>
             </div>
-            <Icon className={`w-4 h-4 ${c.accent} opacity-80 shrink-0`} />
+            <div className={`p-1.5 rounded-md shrink-0 ${c.accent}`}>
+              <Icon className="w-4 h-4" />
+            </div>
           </div>
         );
       })}

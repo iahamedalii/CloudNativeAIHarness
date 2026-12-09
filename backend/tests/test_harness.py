@@ -72,7 +72,7 @@ class TestCodingHarnessPhase3(unittest.TestCase):
             orchestrator = OrchestratorManager(self.cfg, db, bus)
             await orchestrator.initialize()
 
-            runs = await orchestrator.submit_batch(DEMO_FIVE_AGENT_TASKS)
+            runs = await orchestrator.submit_batch(DEMO_FIVE_AGENT_TASKS[:5])
             self.assertEqual(len(runs), 5)
             await orchestrator.wait_all()
 
@@ -213,6 +213,50 @@ class TestCodingHarnessPhase3(unittest.TestCase):
             recovered = db.get_run(crashed.id)
             self.assertIsNotNone(recovered)
             self.assertEqual(recovered.status, RunStatus.QUEUED)  # type: ignore[union-attr]
+
+        asyncio.run(_run())
+
+
+    def test_planner_fanout_parallel_subtasks_merge_and_approval(self) -> None:
+        async def _run() -> None:
+            db = Database(self.cfg.db_path)
+            bus = EventBus(db)
+            orchestrator = OrchestratorManager(self.cfg, db, bus)
+            await orchestrator.initialize()
+
+            parent = await orchestrator.submit_task(
+                TaskCreateRequest(
+                    title="Fix calculator & interval scheduler (Fan-Out)",
+                    repo_url="sample://local",
+                    prompt="Fix compound_interest and safe_divide in src/calculator.py, and fix merge_intervals in src/scheduler.py.",
+                    test_command="python3 -m unittest tests/test_calculator.py tests/test_scheduler.py -v",
+                    fanout=True,
+                    max_subtasks=2,
+                )
+            )
+            await orchestrator.wait_all()
+
+            done_parent = db.get_run(parent.id)
+            self.assertIsNotNone(done_parent)
+            assert done_parent is not None
+            self.assertTrue(done_parent.is_fanout_parent)
+            self.assertEqual(len(done_parent.subtask_ids), 2)
+            self.assertEqual(
+                done_parent.status,
+                RunStatus.AWAITING_APPROVAL,
+                msg=f"Fan-out parent error: {done_parent.error}",
+            )
+            self.assertEqual(done_parent.files_changed, 2)
+            self.assertIn("src/calculator.py", done_parent.patch_diff)
+            self.assertIn("src/scheduler.py", done_parent.patch_diff)
+            self.assertEqual(done_parent.review_status, "ACCEPTED")
+
+            for cid in done_parent.subtask_ids:
+                child = db.get_run(cid)
+                self.assertIsNotNone(child)
+                assert child is not None
+                self.assertEqual(child.parent_run_id, done_parent.id)
+                self.assertEqual(child.status, RunStatus.COMPLETED)
 
         asyncio.run(_run())
 

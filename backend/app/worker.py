@@ -1,8 +1,8 @@
 """Standalone scalable Worker process (`python -m app.worker`).
 
 Consumes queued run IDs from Redis (`TaskQueue`), atomically claims each run with an
-execution lease in PostgreSQL, renews leases via background heartbeats, streams live
-events over Redis Pub/Sub, and recovers stale runs if a peer worker crashes.
+execution lease in PostgreSQL, supports both standard 4-role runs and Planner Fan-Out
+parent runs, renews leases via heartbeats, streams SSE via Redis Pub/Sub, and recovers stale leases.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import logging
 import signal
 from typing import Optional
 
+from app.agent.fanout import FanoutCoordinator
 from app.agent.llm import LLMClient
 from app.agent.loop import AutonomousAgentLoop
 from app.artifacts import ArtifactManager
@@ -75,6 +76,21 @@ class HarnessWorker:
     async def _persist_run(self, run: AgentRun) -> None:
         await asyncio.to_thread(self.db.save_run, run)
 
+    async def _enqueue_child_run(self, child: AgentRun) -> None:
+        await self._persist_run(child)
+        await self.event_bus.emit(
+            child.id,
+            EventType.RUN_STATUS,
+            AgentPhase.QUEUED,
+            {
+                "status": RunStatus.QUEUED.value,
+                "phase": AgentPhase.QUEUED.value,
+                "parent_run_id": child.parent_run_id,
+                "role_states": child.role_states,
+            },
+        )
+        await self.task_queue.enqueue(child.id)
+
     async def _lease_heartbeat_loop(self, run_id: str, stop_hb: asyncio.Event, task: asyncio.Task[AgentRun]) -> None:
         interval = max(2, min(self.cfg.heartbeat_interval_seconds, self.cfg.lease_ttl_seconds // 3))
         while not stop_hb.is_set():
@@ -92,7 +108,7 @@ class HarnessWorker:
                     break
 
     async def process_run_id(self, run_id: str) -> Optional[AgentRun]:
-        """Claim and execute a single queued run ID with lease protection."""
+        """Claim and execute a single queued run ID (standard or fan-out parent) with lease protection."""
         claimed = await asyncio.to_thread(
             self.db.claim_run, run_id, self.worker_id, self.cfg.lease_ttl_seconds
         )
@@ -101,26 +117,42 @@ class HarnessWorker:
             return None
 
         logger.info(
-            "Worker %s claimed run %s (attempt %d): %s",
+            "Worker %s claimed run %s (attempt %d, fanout=%s): %s",
             self.worker_id,
             claimed.id,
             claimed.attempt_count,
+            claimed.is_fanout_parent,
             claimed.title,
         )
 
-        loop_runner = AutonomousAgentLoop(
-            cfg=self.cfg,
-            db=self.db,
-            repo_cache=self.repo_cache,
-            artifacts=self.artifacts,
-            sandbox_driver=self._driver,
-            llm_client=self.llm_client,
-            event_bus=self.event_bus,
-            persist_run=self._persist_run,
-        )
+        if claimed.is_fanout_parent:
+            coordinator = FanoutCoordinator(
+                cfg=self.cfg,
+                db=self.db,
+                repo_cache=self.repo_cache,
+                artifacts=self.artifacts,
+                sandbox_driver=self._driver,
+                llm_client=self.llm_client,
+                event_bus=self.event_bus,
+                persist_run=self._persist_run,
+                enqueue_child=self._enqueue_child_run,
+            )
+            coro = coordinator.execute(claimed)
+        else:
+            loop_runner = AutonomousAgentLoop(
+                cfg=self.cfg,
+                db=self.db,
+                repo_cache=self.repo_cache,
+                artifacts=self.artifacts,
+                sandbox_driver=self._driver,
+                llm_client=self.llm_client,
+                event_bus=self.event_bus,
+                persist_run=self._persist_run,
+            )
+            coro = loop_runner.execute(claimed)
 
         stop_hb = asyncio.Event()
-        exec_task = asyncio.create_task(loop_runner.execute(claimed), name=f"exec-{run_id}")
+        exec_task = asyncio.create_task(coro, name=f"exec-{run_id}")
         hb_task = asyncio.create_task(
             self._lease_heartbeat_loop(run_id, stop_hb, exec_task),
             name=f"lease-{run_id}",
@@ -130,6 +162,9 @@ class HarnessWorker:
             return await asyncio.wait_for(exec_task, timeout=self.cfg.agent_timeout_seconds)
         except asyncio.TimeoutError:
             exec_task.cancel()
+            for k, v in list(claimed.role_states.items()):
+                if v == "running":
+                    claimed.role_states[k] = "failed"
             claimed.error = f"Agent timed out after {self.cfg.agent_timeout_seconds}s on {self.worker_id}"
             claimed.status = RunStatus.FAILED
             claimed.phase = AgentPhase.FAILED
@@ -143,6 +178,7 @@ class HarnessWorker:
                     "status": RunStatus.FAILED.value,
                     "phase": AgentPhase.FAILED.value,
                     "worker_id": self.worker_id,
+                    "role_states": claimed.role_states,
                     "error": claimed.error,
                 },
             )

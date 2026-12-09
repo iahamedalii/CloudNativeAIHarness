@@ -1,11 +1,12 @@
-"""FastAPI entrypoint exposing REST control endpoints, ZIP uploads, artifacts, workers, approval gates, and SSE."""
+"""FastAPI entrypoint exposing REST control endpoints, Planner Fan-Out, ZIP uploads, artifacts, workers, approval gates, and SSE."""
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from typing import Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 
@@ -56,7 +57,34 @@ DEMO_FIVE_AGENT_TASKS: list[TaskCreateRequest] = [
         prompt="Fix merge_intervals in src/scheduler.py to sort unsorted inputs and merge touching intervals so test_scheduler.py passes.",
         test_command="python3 -m unittest tests/test_scheduler.py -v",
     ),
+    TaskCreateRequest(
+        title="Fix calculator & verify edge cases",
+        repo_url="sample://local",
+        prompt="Fix compound_interest and safe_divide in src/calculator.py and ensure negative/zero edge cases pass test_calculator.py.",
+        test_command="python3 -m unittest tests/test_calculator.py -v",
+    ),
 ]
+
+
+def _build_demo_batch(count: int) -> list[TaskCreateRequest]:
+    capped = max(1, min(12, count))
+    result: list[TaskCreateRequest] = []
+    for i in range(capped):
+        base = DEMO_FIVE_AGENT_TASKS[i % len(DEMO_FIVE_AGENT_TASKS)]
+        if i < len(DEMO_FIVE_AGENT_TASKS):
+            result.append(base)
+        else:
+            result.append(
+                TaskCreateRequest(
+                    title=f"{base.title} (#{i + 1})",
+                    repo_url=base.repo_url,
+                    prompt=base.prompt,
+                    test_command=base.test_command,
+                    branch=base.branch,
+                    require_approval=base.require_approval,
+                )
+            )
+    return result
 
 
 def create_app() -> FastAPI:
@@ -74,7 +102,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="Cloud-Native AI Coding Harness",
-        version="3.0.0-phase3",
+        version="3.5.0-phase3.5",
         lifespan=lifespan,
     )
 
@@ -95,7 +123,7 @@ def create_app() -> FastAPI:
     async def health() -> dict[str, str | int]:
         return {
             "status": "ok",
-            "version": "phase-3",
+            "version": "phase-3.5",
             "sandbox_driver": orchestrator.active_driver_name,
             "llm_provider": settings.llm_provider,
             "database_backend": db.backend_name,
@@ -130,8 +158,10 @@ def create_app() -> FastAPI:
         file: UploadFile = File(...),
         title: str = Form(...),
         prompt: str = Form(...),
-        test_command: str = Form("python3 -m unittest discover -s tests -v"),
+        test_command: str = Form(""),
         require_approval: bool = Form(True),
+        fanout: bool = Form(False),
+        max_subtasks: int = Form(2),
     ) -> AgentRun:
         if not file.filename or not file.filename.lower().endswith(".zip"):
             raise HTTPException(status_code=400, detail="Only .zip archives are supported.")
@@ -150,6 +180,8 @@ def create_app() -> FastAPI:
             test_command=test_command,
             branch="main",
             require_approval=require_approval,
+            fanout=fanout,
+            max_subtasks=min(3, max(2, max_subtasks)),
         )
         return await orchestrator.submit_task(req)
 
@@ -157,9 +189,16 @@ def create_app() -> FastAPI:
     async def create_batch(req: BatchCreateRequest) -> list[AgentRun]:
         return await orchestrator.submit_batch(req.tasks)
 
+    @app.post("/api/demo/launch-agents", response_model=list[AgentRun], status_code=201)
+    async def launch_demo_agents(count: Optional[int] = Query(default=None, ge=1, le=12)) -> list[AgentRun]:
+        if count is None:
+            m = await orchestrator.get_metrics()
+            count = m.max_concurrent_agents
+        return await orchestrator.submit_batch(_build_demo_batch(count))
+
     @app.post("/api/demo/launch-5-agents", response_model=list[AgentRun], status_code=201)
     async def launch_five_demo_agents() -> list[AgentRun]:
-        return await orchestrator.submit_batch(DEMO_FIVE_AGENT_TASKS)
+        return await orchestrator.submit_batch(DEMO_FIVE_AGENT_TASKS[:5])
 
     @app.get("/api/runs/{run_id}", response_model=AgentRun)
     async def get_run(run_id: str) -> AgentRun:

@@ -84,6 +84,10 @@ class Database:
                     iteration INTEGER NOT NULL,
                     max_iterations INTEGER NOT NULL,
                     require_approval INTEGER NOT NULL DEFAULT 1,
+                    parent_run_id TEXT,
+                    is_fanout_parent INTEGER NOT NULL DEFAULT 0,
+                    subtask_ids_json TEXT,
+                    max_subtasks INTEGER NOT NULL DEFAULT 2,
                     sandbox_driver TEXT NOT NULL DEFAULT '',
                     sandbox_id TEXT NOT NULL DEFAULT '',
                     worker_id TEXT NOT NULL DEFAULT '',
@@ -117,6 +121,10 @@ class Database:
                 ("worker_id", "TEXT NOT NULL DEFAULT ''"),
                 ("lease_expires_at", "TEXT"),
                 ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("parent_run_id", "TEXT"),
+                ("is_fanout_parent", "INTEGER NOT NULL DEFAULT 0"),
+                ("subtask_ids_json", "TEXT"),
+                ("max_subtasks", "INTEGER NOT NULL DEFAULT 2"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -175,6 +183,10 @@ class Database:
                         iteration INTEGER NOT NULL,
                         max_iterations INTEGER NOT NULL,
                         require_approval INTEGER NOT NULL DEFAULT 1,
+                        parent_run_id TEXT,
+                        is_fanout_parent INTEGER NOT NULL DEFAULT 0,
+                        subtask_ids_json TEXT,
+                        max_subtasks INTEGER NOT NULL DEFAULT 2,
                         sandbox_driver TEXT NOT NULL DEFAULT '',
                         sandbox_id TEXT NOT NULL DEFAULT '',
                         worker_id TEXT NOT NULL DEFAULT '',
@@ -198,6 +210,10 @@ class Database:
                     """
                 )
             )
+            conn.execute(text("ALTER TABLE runs ADD COLUMN IF NOT EXISTS parent_run_id TEXT"))
+            conn.execute(text("ALTER TABLE runs ADD COLUMN IF NOT EXISTS is_fanout_parent INTEGER NOT NULL DEFAULT 0"))
+            conn.execute(text("ALTER TABLE runs ADD COLUMN IF NOT EXISTS subtask_ids_json TEXT"))
+            conn.execute(text("ALTER TABLE runs ADD COLUMN IF NOT EXISTS max_subtasks INTEGER NOT NULL DEFAULT 2"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at DESC)"))
             conn.execute(
@@ -262,6 +278,10 @@ class Database:
             "iteration": run.iteration,
             "max_iterations": run.max_iterations,
             "require_approval": int(run.require_approval),
+            "parent_run_id": run.parent_run_id,
+            "is_fanout_parent": int(run.is_fanout_parent),
+            "subtask_ids_json": json.dumps(run.subtask_ids),
+            "max_subtasks": run.max_subtasks,
             "sandbox_driver": run.sandbox_driver,
             "sandbox_id": run.sandbox_id,
             "worker_id": run.worker_id,
@@ -289,6 +309,7 @@ class Database:
                 INSERT INTO runs (
                     id, title, repo_url, prompt, test_command, branch,
                     status, phase, iteration, max_iterations, require_approval,
+                    parent_run_id, is_fanout_parent, subtask_ids_json, max_subtasks,
                     sandbox_driver, sandbox_id, worker_id, lease_expires_at, attempt_count,
                     cache_hit, startup_ms, tests_passed,
                     patch_diff, files_changed, lines_added, lines_removed,
@@ -297,6 +318,7 @@ class Database:
                 ) VALUES (
                     :id, :title, :repo_url, :prompt, :test_command, :branch,
                     :status, :phase, :iteration, :max_iterations, :require_approval,
+                    :parent_run_id, :is_fanout_parent, :subtask_ids_json, :max_subtasks,
                     :sandbox_driver, :sandbox_id, :worker_id, :lease_expires_at, :attempt_count,
                     :cache_hit, :startup_ms, :tests_passed,
                     :patch_diff, :files_changed, :lines_added, :lines_removed,
@@ -307,6 +329,7 @@ class Database:
                     status = EXCLUDED.status,
                     phase = EXCLUDED.phase,
                     iteration = EXCLUDED.iteration,
+                    subtask_ids_json = EXCLUDED.subtask_ids_json,
                     sandbox_driver = EXCLUDED.sandbox_driver,
                     sandbox_id = EXCLUDED.sandbox_id,
                     worker_id = EXCLUDED.worker_id,
@@ -337,6 +360,7 @@ class Database:
                 INSERT OR REPLACE INTO runs (
                     id, title, repo_url, prompt, test_command, branch,
                     status, phase, iteration, max_iterations, require_approval,
+                    parent_run_id, is_fanout_parent, subtask_ids_json, max_subtasks,
                     sandbox_driver, sandbox_id, worker_id, lease_expires_at, attempt_count,
                     cache_hit, startup_ms, tests_passed,
                     patch_diff, files_changed, lines_added, lines_removed,
@@ -345,6 +369,7 @@ class Database:
                 ) VALUES (
                     :id, :title, :repo_url, :prompt, :test_command, :branch,
                     :status, :phase, :iteration, :max_iterations, :require_approval,
+                    :parent_run_id, :is_fanout_parent, :subtask_ids_json, :max_subtasks,
                     :sandbox_driver, :sandbox_id, :worker_id, :lease_expires_at, :attempt_count,
                     :cache_hit, :startup_ms, :tests_passed,
                     :patch_diff, :files_changed, :lines_added, :lines_removed,
@@ -780,6 +805,10 @@ class Database:
             iteration=row["iteration"],
             max_iterations=row["max_iterations"],
             require_approval=bool(row["require_approval"]),
+            parent_run_id=row["parent_run_id"] if "parent_run_id" in row.keys() else None,
+            is_fanout_parent=bool(row["is_fanout_parent"]) if "is_fanout_parent" in row.keys() else False,
+            subtask_ids=json.loads(row["subtask_ids_json"]) if ("subtask_ids_json" in row.keys() and row["subtask_ids_json"]) else [],
+            max_subtasks=int(row["max_subtasks"] or 2) if "max_subtasks" in row.keys() else 2,
             sandbox_driver=row["sandbox_driver"],
             sandbox_id=row["sandbox_id"],
             worker_id=row["worker_id"] or "",

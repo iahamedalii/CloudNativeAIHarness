@@ -211,6 +211,15 @@ class AutonomousAgentLoop:
                 },
             )
 
+            if not (run.test_command or "").strip():
+                pkg_txt = await tools.read_file(self.analyst.role, "package.json") if "package.json" in repo_ctx.file_tree else None
+                mk_txt = await tools.read_file(self.analyst.role, "Makefile") if "Makefile" in repo_ctx.file_tree else None
+                run.test_command = self.analyst.detect_test_command(
+                    repo_ctx.file_tree, package_json_text=pkg_txt, makefile_text=mk_txt
+                )
+                await self.persist_run(run)
+                await self._term_meta(run, f"Auto-detected test command: {run.test_command}")
+
             await self.event_bus.emit(
                 run.id,
                 EventType.TERMINAL,
@@ -221,15 +230,20 @@ class AutonomousAgentLoop:
             last_test_output = f"EXIT_CODE={baseline.exit_code}\n{baseline.stdout}\n{baseline.stderr}"
             await self._term_meta(run, f"Baseline test exited with code {baseline.exit_code} ({baseline.duration_ms:.0f}ms)")
 
+            baseline_detail = (
+                f"Reproduced failing test (exit code {baseline.exit_code}) in {baseline.duration_ms:.0f}ms"
+                if baseline.exit_code != 0
+                else f"Baseline tests passed (exit code 0) in {baseline.duration_ms:.0f}ms"
+            )
             await self.event_bus.emit(
                 run.id,
                 EventType.TRACE,
                 AgentPhase.ANALYZING,
                 {
-                    "step": "Testing Agent — Baseline verification",
-                    "detail": f"Exit code {baseline.exit_code} in {baseline.duration_ms:.0f}ms",
+                    "step": "Testing Agent — Baseline reproduction",
+                    "detail": baseline_detail,
                     "duration_ms": baseline.duration_ms,
-                    "ok": baseline.exit_code == 0,
+                    "ok": True,
                 },
             )
             await self._set_phase(
@@ -441,12 +455,18 @@ class AutonomousAgentLoop:
             await asyncio.to_thread(self.artifacts.save_execution_report, run, audits)
 
         except asyncio.CancelledError:
+            for k, v in list(run.role_states.items()):
+                if v == "running":
+                    run.role_states[k] = "failed"
             run.error = "Run cancelled by user."
             run.completed_at = utc_now_iso()
             await self._term_meta(run, "Run cancelled by user.")
             await self._set_phase(run, AgentPhase.FAILED, RunStatus.CANCELLED)
             raise
         except Exception as exc:
+            for k, v in list(run.role_states.items()):
+                if v == "running":
+                    run.role_states[k] = "failed"
             err_msg = str(exc).strip() or f"{type(exc).__name__}: unexpected execution failure"
             run.error = err_msg
             run.completed_at = utc_now_iso()

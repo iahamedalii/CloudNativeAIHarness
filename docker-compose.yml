@@ -80,7 +80,7 @@ services:
       - .env
     environment:
       - MAX_CONCURRENT_AGENTS=${MAX_CONCURRENT_AGENTS:-5}
-      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-3}
+      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-2}
       - SANDBOX_DRIVER=${SANDBOX_DRIVER:-docker}
       - SANDBOX_IMAGE=coding-harness-sandbox:latest
       - LLM_PROVIDER=${LLM_PROVIDER:-demo}
