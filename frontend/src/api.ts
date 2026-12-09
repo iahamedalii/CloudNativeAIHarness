@@ -25,6 +25,7 @@ async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getMetrics: () => jsonFetch<HarnessMetrics>("/api/metrics"),
   listRuns: () => jsonFetch<AgentRun[]>("/api/runs"),
+  clearRuns: () => jsonFetch<{ deleted: number }>("/api/runs", { method: "DELETE" }),
   getRun: (id: string) => jsonFetch<AgentRun>(`/api/runs/${id}`),
   getRunEvents: (id: string) => jsonFetch<StreamEvent[]>(`/api/runs/${id}/events`),
   getRunTools: (id: string) => jsonFetch<ToolAuditRecord[]>(`/api/runs/${id}/tools`),
@@ -33,6 +34,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  uploadZipRun: async (formData: FormData): Promise<AgentRun> => {
+    const res = await fetch(`${API_BASE}/api/runs/upload`, {
+      method: "POST",
+      body: formData,
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`API ${res.status}: ${body}`);
+    }
+    return res.json() as Promise<AgentRun>;
+  },
   launchDemoFive: () =>
     jsonFetch<AgentRun[]>("/api/demo/launch-5-agents", { method: "POST" }),
   approveRun: (id: string) =>
@@ -45,6 +57,8 @@ export const api = {
   cancelRun: (id: string) =>
     jsonFetch<{ cancelled: boolean }>(`/api/runs/${id}/cancel`, { method: "POST" }),
   patchDownloadUrl: (id: string) => `${API_BASE}/api/runs/${id}/patch`,
+  zipDownloadUrl: (id: string) => `${API_BASE}/api/runs/${id}/artifacts/zip`,
+  reportDownloadUrl: (id: string) => `${API_BASE}/api/runs/${id}/artifacts/report`,
   globalStreamUrl: () => `${API_BASE}/api/stream`,
   runStreamUrl: (id: string) => `${API_BASE}/api/runs/${id}/stream`,
 };

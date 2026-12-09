@@ -8,6 +8,7 @@ import {
   Rocket,
   Plus,
   RefreshCw,
+  Trash2,
   Check,
   X,
   CheckCircle2,
@@ -52,6 +53,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TabKey>("trace");
   const [modalOpen, setModalOpen] = useState(false);
   const [launchingBatch, setLaunchingBatch] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const [approving, setApproving] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -61,7 +64,9 @@ export default function App() {
       setMetrics(m);
       setRuns(r);
       setErrorBanner(null);
-      if (!selectedId && r.length > 0) {
+      if (r.length === 0) {
+        setSelectedId(null);
+      } else if (!selectedId || !r.some((item) => item.id === selectedId)) {
         setSelectedId(r[0].id);
       }
     } catch (err) {
@@ -70,6 +75,40 @@ export default function App() {
       );
     }
   }, [selectedId]);
+
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await refreshState();
+      if (selectedId) {
+        const [evs, audits] = await Promise.all([
+          api.getRunEvents(selectedId).catch(() => []),
+          api.getRunTools(selectedId).catch(() => []),
+        ]);
+        setEvents(evs);
+        setToolAudits(audits);
+      }
+    } finally {
+      setTimeout(() => setRefreshing(false), 300);
+    }
+  };
+
+  const handleClearHistory = async () => {
+    setClearing(true);
+    try {
+      await api.clearRuns();
+      setEvents([]);
+      setLiveDiff("");
+      setLiveReview(null);
+      setToolAudits([]);
+      setSelectedId(null);
+      await refreshState();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to clear history.");
+    } finally {
+      setClearing(false);
+    }
+  };
 
   useEffect(() => {
     refreshState();
@@ -165,6 +204,12 @@ export default function App() {
     setSelectedId(created.id);
   };
 
+  const handleUploadZip = async (formData: FormData) => {
+    const created = await api.uploadZipRun(formData);
+    await refreshState();
+    setSelectedId(created.id);
+  };
+
   const handleCancelRun = async (id: string) => {
     await api.cancelRun(id);
     await refreshState();
@@ -191,6 +236,7 @@ export default function App() {
   };
 
   const selectedRun = runs.find((r) => r.id === selectedId) || null;
+  const maxAgents = metrics?.max_concurrent_agents ?? 5;
 
   const tabs: { key: TabKey; label: string; icon: React.ElementType }[] = [
     { key: "trace", label: "Execution Trace", icon: Activity },
@@ -202,65 +248,73 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100">
-      <header className="border-b border-slate-800 bg-slate-950/90 backdrop-blur px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-            <h1 className="text-lg font-bold tracking-tight text-white">
-              Cloud-Native AI Coding Harness
-            </h1>
-            <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-cyan-950 text-cyan-300 border border-cyan-800/60">
-              4-Agent Control Plane
-            </span>
-          </div>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Analyst → Coder → Tester → Reviewer • Permissioned Tool Registry • Human Approval Gate • Isolated Docker Sandboxes
-          </p>
+      <header className="border-b border-slate-800 bg-slate-950/95 backdrop-blur px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+          <h1 className="text-base font-bold tracking-tight text-white">
+            Cloud-Native AI Coding Harness
+          </h1>
+          <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-cyan-950 text-cyan-300 border border-cyan-800/60">
+            {maxAgents}-Agent Control Plane
+          </span>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
           <button
-            onClick={refreshState}
-            title="Refresh"
-            className="p-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300"
+            onClick={handleManualRefresh}
+            disabled={refreshing}
+            title="Refresh state and live events"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 disabled:opacity-60"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin text-cyan-400" : ""}`} />
+            Refresh
+          </button>
+          <button
+            onClick={handleClearHistory}
+            disabled={clearing || runs.length === 0}
+            title="Clear all finished agent runs from history"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 hover:bg-rose-950/70 hover:text-rose-300 hover:border-rose-800/70 border border-slate-800 text-slate-300 disabled:opacity-40"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            {clearing ? "Clearing..." : "Clear History"}
           </button>
           <button
             onClick={() => setModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-3.5 h-3.5" />
             New Task
           </button>
           <button
             onClick={handleLaunchDemoBatch}
             disabled={launchingBatch}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 disabled:opacity-50"
           >
-            <Rocket className="w-4 h-4" />
-            {launchingBatch ? "Launching 5 Agents..." : "Launch 5 Concurrent Agents"}
+            <Rocket className="w-3.5 h-3.5" />
+            {launchingBatch ? "Launching..." : "Launch 5 Concurrent Agents"}
           </button>
         </div>
       </header>
 
       {errorBanner && (
-        <div className="mx-6 mt-4 px-4 py-2.5 rounded-lg bg-rose-950/70 border border-rose-800 text-rose-200 text-xs font-mono">
+        <div className="mx-5 mt-3 px-4 py-2 rounded-lg bg-rose-950/70 border border-rose-800 text-rose-200 text-xs font-mono">
           Backend connection error: {errorBanner}
         </div>
       )}
 
-      <section className="px-6 pt-4">
+      {/* Compact Top Metrics Strip */}
+      <section className="px-5 pt-3">
         <MetricsBar metrics={metrics} />
       </section>
 
-      <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 p-6 min-h-0">
-        <aside className="lg:col-span-4 bg-slate-900/60 border border-slate-800 rounded-2xl flex flex-col overflow-hidden min-h-[500px]">
-          <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+      {/* Main Workspace: Slim 3-col Sidebar + Roomy 9-col Inspector */}
+      <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3.5 p-5 pt-3 min-h-0">
+        <aside className="lg:col-span-3 bg-slate-900/60 border border-slate-800 rounded-xl flex flex-col overflow-hidden min-h-[540px]">
+          <div className="px-3 py-2.5 border-b border-slate-800 flex items-center justify-between">
+            <h2 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
               Agent Runs ({runs.length})
             </h2>
-            <span className="text-[11px] font-mono text-slate-500">Live Stream</span>
+            <span className="text-[10px] font-mono text-slate-500">Live</span>
           </div>
           <AgentList
             runs={runs}
@@ -270,21 +324,56 @@ export default function App() {
           />
         </aside>
 
-        <section className="lg:col-span-8 bg-slate-900/60 border border-slate-800 rounded-2xl flex flex-col overflow-hidden min-h-[500px]">
+        <section className="lg:col-span-9 bg-slate-900/60 border border-slate-800 rounded-xl flex flex-col overflow-hidden min-h-[540px]">
           {selectedRun ? (
             <>
-              <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <h2 className="text-sm font-semibold text-white truncate">
-                    {selectedRun.title}
-                  </h2>
-                  <p className="text-xs text-slate-400 truncate mt-0.5">
-                    {selectedRun.repo_url} • Sandbox: {selectedRun.sandbox_id || "pending"} • Iteration{" "}
-                    {selectedRun.iteration}/{selectedRun.max_iterations}
-                  </p>
+              {/* Clean Run Header + Single-Row 5-Tab Navigation */}
+              <div className="px-4 py-3 border-b border-slate-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-white truncate">
+                      {selectedRun.title}
+                    </h2>
+                    <p className="text-[11px] text-slate-400 truncate mt-0.5 font-mono">
+                      {selectedRun.repo_url} • sandbox:{selectedRun.sandbox_id || "pending"} • iter{" "}
+                      {selectedRun.iteration}/{selectedRun.max_iterations}
+                    </p>
+                  </div>
+
+                  {/* 4-Role Agent Activity Pipeline */}
+                  <div className="flex flex-wrap items-center gap-2.5 text-[11px]">
+                    {ROLE_PIPELINE.map((role) => {
+                      const st = selectedRun.role_states?.[role.key] || "pending";
+                      return (
+                        <div key={role.key} className="inline-flex items-center gap-1">
+                          {st === "completed" && (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                          )}
+                          {st === "running" && (
+                            <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin" />
+                          )}
+                          {st !== "completed" && st !== "running" && (
+                            <Circle className="w-3.5 h-3.5 text-slate-600" />
+                          )}
+                          <span
+                            className={
+                              st === "completed"
+                                ? "text-emerald-300 font-medium"
+                                : st === "running"
+                                ? "text-cyan-300 font-medium"
+                                : "text-slate-500"
+                            }
+                          >
+                            {role.label}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                {/* Full-Width Single-Row 5-Tab Bar */}
+                <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 overflow-x-auto">
                   {tabs.map((tab) => {
                     const Icon = tab.icon;
                     const active = activeTab === tab.key;
@@ -292,9 +381,9 @@ export default function App() {
                       <button
                         key={tab.key}
                         onClick={() => setActiveTab(tab.key)}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                           active
-                            ? "bg-slate-800 text-cyan-300"
+                            ? "bg-slate-800 text-cyan-300 shadow-sm"
                             : "text-slate-400 hover:text-slate-200"
                         }`}
                       >
@@ -306,53 +395,22 @@ export default function App() {
                 </div>
               </div>
 
-              {/* 4-Role Agent Activity Pipeline */}
-              <div className="px-5 py-2.5 bg-slate-950/60 border-b border-slate-800 flex flex-wrap items-center gap-3 text-xs">
-                {ROLE_PIPELINE.map((role) => {
-                  const st = selectedRun.role_states?.[role.key] || "pending";
-                  return (
-                    <div key={role.key} className="inline-flex items-center gap-1.5">
-                      {st === "completed" && (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                      )}
-                      {st === "running" && (
-                        <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin" />
-                      )}
-                      {st !== "completed" && st !== "running" && (
-                        <Circle className="w-3.5 h-3.5 text-slate-600" />
-                      )}
-                      <span
-                        className={
-                          st === "completed"
-                            ? "text-emerald-300 font-medium"
-                            : st === "running"
-                            ? "text-cyan-300 font-medium"
-                            : "text-slate-500"
-                        }
-                      >
-                        {role.label}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-
               {/* Human-in-the-Loop Approval Gate Banner */}
               {selectedRun.status === "awaiting_approval" && (
-                <div className="px-5 py-3 bg-amber-950/40 border-b border-amber-800/70 flex flex-wrap items-center justify-between gap-3">
+                <div className="px-4 py-2.5 bg-amber-950/40 border-b border-amber-800/70 flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs text-amber-200">
                     <span className="font-semibold">Awaiting Human Approval:</span> Tests passed and
                     Review Agent returned{" "}
                     <span className="font-mono font-semibold text-emerald-300">
                       {selectedRun.review_status || "ACCEPTED"}
                     </span>
-                    . Inspect the diff and review findings before approving patch delivery.
+                    .
                   </div>
                   <div className="flex items-center gap-2">
                     <button
                       disabled={approving}
                       onClick={() => handleReject(selectedRun.id)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-950 hover:bg-rose-900 text-rose-200 border border-rose-800 disabled:opacity-50"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-rose-950 hover:bg-rose-900 text-rose-200 border border-rose-800 disabled:opacity-50"
                     >
                       <X className="w-3.5 h-3.5" />
                       Reject
@@ -360,7 +418,7 @@ export default function App() {
                     <button
                       disabled={approving}
                       onClick={() => handleApprove(selectedRun.id)}
-                      className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 disabled:opacity-50"
+                      className="inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 disabled:opacity-50"
                     >
                       <Check className="w-3.5 h-3.5" />
                       Approve & Deliver Patch
@@ -385,13 +443,13 @@ export default function App() {
             </>
           ) : (
             <div className="flex-1 flex flex-col items-center justify-center p-10 text-center text-slate-400">
-              <Rocket className="w-10 h-10 text-cyan-400/70 mb-3" />
-              <h3 className="text-base font-semibold text-slate-200">
-                4-Agent Autonomous Coding Harness Ready
+              <Rocket className="w-9 h-9 text-cyan-400/70 mb-3" />
+              <h3 className="text-sm font-semibold text-slate-200">
+                {maxAgents}-Agent Autonomous Coding Harness Ready
               </h3>
-              <p className="text-sm text-slate-500 max-w-md mt-1">
-                Click <span className="text-cyan-400">Launch 5 Concurrent Agents</span> to watch
-                Analyst, Coder, Tester, and Review agents execute in isolated Docker sandboxes.
+              <p className="text-xs text-slate-500 max-w-md mt-1">
+                Click <span className="text-cyan-400">Launch 5 Concurrent Agents</span> or{" "}
+                <span className="text-slate-300">New Task</span> (GitHub URL or .ZIP upload) to start.
               </p>
             </div>
           )}
@@ -402,6 +460,7 @@ export default function App() {
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         onSubmit={handleCreateTask}
+        onUploadZip={handleUploadZip}
       />
     </div>
   );

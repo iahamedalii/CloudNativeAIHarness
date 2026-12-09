@@ -1,4 +1,4 @@
-"""Bounded-concurrency Orchestrator managing 4-5+ concurrent coding agents and human approval gates."""
+"""Bounded-concurrency Orchestrator managing concurrent coding agents, artifacts, and approval gates."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from typing import Optional
 
 from app.agent.llm import LLMClient
 from app.agent.loop import AutonomousAgentLoop
+from app.artifacts import ArtifactManager
 from app.cache.repo_cache import RepoCacheManager
 from app.config import Settings
 from app.db import Database
@@ -36,6 +37,7 @@ class OrchestratorManager:
             workspace_root=cfg.workspace_root,
             sample_repo_path=cfg.sample_repo_path,
         )
+        self.artifacts = ArtifactManager(cfg.db_path.parent / "artifacts")
         self.llm_client = LLMClient(cfg)
         self._semaphore = asyncio.Semaphore(cfg.max_concurrent_agents)
         self._tasks: dict[str, asyncio.Task[AgentRun]] = {}
@@ -100,6 +102,7 @@ class OrchestratorManager:
             cfg=self.cfg,
             db=self.db,
             repo_cache=self.repo_cache,
+            artifacts=self.artifacts,
             sandbox_driver=self._driver,
             llm_client=self.llm_client,
             event_bus=self.event_bus,
@@ -133,6 +136,8 @@ class OrchestratorManager:
         run.phase = AgentPhase.DONE
         run.completed_at = utc_now_iso()
         await self._persist_run(run)
+        audits = await asyncio.to_thread(self.db.list_tool_audits, run.id)
+        await asyncio.to_thread(self.artifacts.save_execution_report, run, audits)
         await self.event_bus.emit(
             run.id,
             EventType.TRACE,
@@ -161,6 +166,8 @@ class OrchestratorManager:
         run.error = reason
         run.completed_at = utc_now_iso()
         await self._persist_run(run)
+        audits = await asyncio.to_thread(self.db.list_tool_audits, run.id)
+        await asyncio.to_thread(self.artifacts.save_execution_report, run, audits)
         await self.event_bus.emit(
             run.id,
             EventType.TRACE,
@@ -184,6 +191,12 @@ class OrchestratorManager:
             },
         )
         return run
+
+    async def clear_history(self) -> int:
+        deleted_ids = await asyncio.to_thread(self.db.clear_finished_runs)
+        if deleted_ids:
+            await asyncio.to_thread(self.artifacts.delete_artifacts, deleted_ids)
+        return len(deleted_ids)
 
     async def cancel_run(self, run_id: str) -> bool:
         task = self._tasks.get(run_id)

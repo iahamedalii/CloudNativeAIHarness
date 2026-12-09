@@ -1,5 +1,5 @@
 import React from "react";
-import { Download, FileCode2 } from "lucide-react";
+import { Download, FileCode2, FileArchive, FileJson } from "lucide-react";
 import { AgentRun } from "../types";
 import { api } from "../api";
 
@@ -14,7 +14,7 @@ export const DiffPanel: React.FC<Props> = ({ run, liveDiff }) => {
   if (!diff) {
     return (
       <div className="p-8 text-center text-slate-500 text-sm">
-        Unified git diff will appear here once the agent reaches PATCH_DELIVERY.
+        Unified git diff and downloadable artifacts will appear here once the agent reaches Review.
       </div>
     );
   }
@@ -23,7 +23,7 @@ export const DiffPanel: React.FC<Props> = ({ run, liveDiff }) => {
 
   return (
     <div className="flex flex-col h-full">
-      <div className="flex items-center justify-between px-4 py-2.5 bg-slate-900 border-b border-slate-800">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-slate-900 border-b border-slate-800">
         <div className="flex items-center gap-3 text-xs font-mono">
           <span className="inline-flex items-center gap-1.5 text-slate-300">
             <FileCode2 className="w-4 h-4 text-cyan-400" />
@@ -33,14 +33,32 @@ export const DiffPanel: React.FC<Props> = ({ run, liveDiff }) => {
           <span className="text-rose-400">-{run.lines_removed}</span>
         </div>
 
-        <a
-          href={api.patchDownloadUrl(run.id)}
-          download={`agent-${run.id}.patch`}
-          className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700"
-        >
-          <Download className="w-3.5 h-3.5" />
-          Download .patch
-        </a>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <a
+            href={api.patchDownloadUrl(run.id)}
+            download={`implementation-${run.id}.patch`}
+            className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700"
+          >
+            <Download className="w-3.5 h-3.5 text-cyan-400" />
+            .patch
+          </a>
+          <a
+            href={api.zipDownloadUrl(run.id)}
+            download={`modified-project-${run.id}.zip`}
+            className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700"
+          >
+            <FileArchive className="w-3.5 h-3.5 text-violet-400" />
+            modified-project.zip
+          </a>
+          <a
+            href={api.reportDownloadUrl(run.id)}
+            download={`execution-report-${run.id}.json`}
+            className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700"
+          >
+            <FileJson className="w-3.5 h-3.5 text-emerald-400" />
+            report.json
+          </a>
+        </div>
       </div>
 
       <div className="flex-1 overflow-auto bg-slate-950 p-3 font-mono text-xs leading-5">

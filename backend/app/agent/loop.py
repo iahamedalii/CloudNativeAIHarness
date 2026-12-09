@@ -1,10 +1,11 @@
-"""Autonomous multi-role execution loop.
+"""Autonomous multi-role execution loop with artifact bundle generation.
 
 Lifecycle:
   PROVISIONING -> ANALYZING (RepositoryAnalystAgent)
                -> PLANNING / CODING (CodingAgent)
                -> TESTING (TestingAgent) -> [SELF_HEALING retry if failed]
                -> REVIEWING (ReviewAgent)
+               -> ARTIFACT BUNDLE (patch + modified-project.zip + execution-report.json)
                -> AWAITING_APPROVAL (Human-in-the-loop gate) -> DONE
 """
 
@@ -22,6 +23,7 @@ from app.agent.roles import (
     TestingAgent,
 )
 from app.agent.tools import ToolRegistry
+from app.artifacts import ArtifactManager
 from app.cache.repo_cache import RepoCacheManager
 from app.config import Settings
 from app.db import Database
@@ -38,6 +40,7 @@ class AutonomousAgentLoop:
         cfg: Settings,
         db: Database,
         repo_cache: RepoCacheManager,
+        artifacts: ArtifactManager,
         sandbox_driver: SandboxDriver,
         llm_client: LLMClient,
         event_bus: EventBus,
@@ -46,6 +49,7 @@ class AutonomousAgentLoop:
         self.cfg = cfg
         self.db = db
         self.repo_cache = repo_cache
+        self.artifacts = artifacts
         self.sandbox_driver = sandbox_driver
         self.llm_client = llm_client
         self.event_bus = event_bus
@@ -187,7 +191,6 @@ class AutonomousAgentLoop:
                 },
             )
 
-            # Baseline test check via Testing Agent
             await self.event_bus.emit(
                 run.id,
                 EventType.TERMINAL,
@@ -273,7 +276,6 @@ class AutonomousAgentLoop:
                     },
                 )
 
-                # TESTING AGENT: Independent test verification
                 await self._set_phase(
                     run,
                     AgentPhase.TESTING,
@@ -367,7 +369,7 @@ class AutonomousAgentLoop:
                 },
             )
 
-            # 5. HUMAN APPROVAL GATE or FINAL DELIVERY
+            # 5. HUMAN APPROVAL GATE or FINAL DELIVERY + ARTIFACT BUNDLE
             if tests_passed:
                 if run.require_approval:
                     await self._set_phase(
@@ -393,6 +395,12 @@ class AutonomousAgentLoop:
                     RunStatus.FAILED,
                     role_updates={"REVIEW_AGENT": "completed"},
                 )
+
+            # Persist modified-project.zip & execution-report.json before workspace cleanup
+            if workspace_path is not None:
+                await asyncio.to_thread(self.artifacts.save_modified_zip, run.id, workspace_path)
+            audits = await asyncio.to_thread(self.db.list_tool_audits, run.id)
+            await asyncio.to_thread(self.artifacts.save_execution_report, run, audits)
 
         except asyncio.CancelledError:
             run.error = "Run cancelled by user."

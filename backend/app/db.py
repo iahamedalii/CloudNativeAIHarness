@@ -67,7 +67,6 @@ class Database:
                 )
                 """
             )
-            # Safe additive migrations for existing v1 SQLite databases
             existing_cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()
             }
@@ -181,6 +180,22 @@ class Database:
                 "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
             return [self._row_to_run(row) for row in rows]
+
+    def clear_finished_runs(self) -> list[str]:
+        """Delete all non-active runs, their events, and tool audits; return deleted run IDs."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM runs WHERE status NOT IN ('queued', 'running')"
+            ).fetchall()
+            ids = [r["id"] for r in rows]
+            if not ids:
+                return []
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(f"DELETE FROM events WHERE run_id IN ({placeholders})", ids)
+            conn.execute(f"DELETE FROM tool_audits WHERE run_id IN ({placeholders})", ids)
+            conn.execute(f"DELETE FROM runs WHERE id IN ({placeholders})", ids)
+            conn.commit()
+            return ids
 
     def save_event(self, event: StreamEvent) -> None:
         with self._lock, self._connect() as conn:

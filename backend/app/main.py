@@ -1,13 +1,13 @@
-"""FastAPI entrypoint exposing REST control endpoints, approval gates, tool audits, and live SSE streams."""
+"""FastAPI entrypoint exposing REST control endpoints, ZIP uploads, artifacts, approval gates, and SSE."""
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 
 from app.config import settings
 from app.db import Database
@@ -69,7 +69,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="Cloud-Native AI Coding Harness",
-        version="2.0.0-phase1",
+        version="2.1.0-phase2",
         lifespan=lifespan,
     )
 
@@ -89,7 +89,7 @@ def create_app() -> FastAPI:
     async def health() -> dict[str, str | int]:
         return {
             "status": "ok",
-            "version": "phase-1",
+            "version": "phase-2",
             "sandbox_driver": orchestrator.active_driver_name,
             "llm_provider": settings.llm_provider,
             "max_concurrent_agents": settings.max_concurrent_agents,
@@ -103,8 +103,41 @@ def create_app() -> FastAPI:
     async def list_runs(limit: int = 100) -> list[AgentRun]:
         return await asyncio.to_thread(db.list_runs, limit)
 
+    @app.delete("/api/runs")
+    async def clear_runs() -> dict[str, int]:
+        deleted = await orchestrator.clear_history()
+        return {"deleted": deleted}
+
     @app.post("/api/runs", response_model=AgentRun, status_code=201)
     async def create_run(req: TaskCreateRequest) -> AgentRun:
+        return await orchestrator.submit_task(req)
+
+    @app.post("/api/runs/upload", response_model=AgentRun, status_code=201)
+    async def create_run_from_zip(
+        file: UploadFile = File(...),
+        title: str = Form(...),
+        prompt: str = Form(...),
+        test_command: str = Form("python3 -m unittest discover -s tests -v"),
+        require_approval: bool = Form(True),
+    ) -> AgentRun:
+        if not file.filename or not file.filename.lower().endswith(".zip"):
+            raise HTTPException(status_code=400, detail="Only .zip archives are supported.")
+        raw_bytes = await file.read()
+        if len(raw_bytes) > 25 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="ZIP archive exceeds 25 MB upload limit.")
+        try:
+            repo_url = await orchestrator.repo_cache.ingest_zip_upload(file.filename, raw_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        req = TaskCreateRequest(
+            title=title,
+            repo_url=repo_url,
+            prompt=prompt,
+            test_command=test_command,
+            branch="main",
+            require_approval=require_approval,
+        )
         return await orchestrator.submit_task(req)
 
     @app.post("/api/runs/batch", response_model=list[AgentRun], status_code=201)
@@ -157,7 +190,29 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="Run not found")
         return PlainTextResponse(
             content=run.patch_diff or "",
-            headers={"Content-Disposition": f'attachment; filename="agent-{run.id}.patch"'},
+            headers={"Content-Disposition": f'attachment; filename="implementation-{run.id}.patch"'},
+        )
+
+    @app.get("/api/runs/{run_id}/artifacts/zip")
+    async def download_modified_zip(run_id: str) -> FileResponse:
+        path = orchestrator.artifacts.get_artifact_path(run_id, "modified-project.zip")
+        if not path:
+            raise HTTPException(status_code=404, detail="Modified project ZIP not available for this run")
+        return FileResponse(
+            path=str(path),
+            media_type="application/zip",
+            filename=f"modified-project-{run_id}.zip",
+        )
+
+    @app.get("/api/runs/{run_id}/artifacts/report")
+    async def download_execution_report(run_id: str) -> FileResponse:
+        path = orchestrator.artifacts.get_artifact_path(run_id, "execution-report.json")
+        if not path:
+            raise HTTPException(status_code=404, detail="Execution report not available for this run")
+        return FileResponse(
+            path=str(path),
+            media_type="application/json",
+            filename=f"execution-report-{run_id}.json",
         )
 
     @app.post("/api/runs/{run_id}/cancel")
