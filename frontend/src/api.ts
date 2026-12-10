@@ -6,9 +6,13 @@ import {
   ToolAuditRecord,
 } from "./types";
 
+const rawApiBase = import.meta.env.VITE_API_BASE as string | undefined;
 export const API_BASE =
-  (import.meta.env.VITE_API_BASE as string | undefined) ||
-  `${window.location.protocol}//${window.location.hostname}:8000`;
+  rawApiBase !== undefined
+    ? rawApiBase
+    : window.location.port === "5173"
+    ? `${window.location.protocol}//${window.location.hostname}:8000`
+    : "";
 
 async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {

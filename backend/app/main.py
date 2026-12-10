@@ -102,7 +102,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="Cloud-Native AI Coding Harness",
-        version="3.5.0-phase3.5",
+        version="4.0.0-phase4",
         lifespan=lifespan,
     )
 
@@ -123,7 +123,7 @@ def create_app() -> FastAPI:
     async def health() -> dict[str, str | int]:
         return {
             "status": "ok",
-            "version": "phase-3.5",
+            "version": "phase-4",
             "sandbox_driver": orchestrator.active_driver_name,
             "llm_provider": settings.llm_provider,
             "database_backend": db.backend_name,

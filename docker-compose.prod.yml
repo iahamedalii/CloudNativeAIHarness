@@ -1,0 +1,137 @@
+# =============================================================================
+# Production Docker Compose — Single-Port Nginx + Internal PG/Redis/Workers
+# Target Host: Ubuntu 24.04 EC2 (m7i-flex.large: 2 vCPU, 8 GB RAM)
+# Usage:
+#   docker compose -f docker-compose.prod.yml up -d --build
+# =============================================================================
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # Builds the prebuilt sandbox image so agents start in <1s
+  sandbox-image:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    image: coding-harness-sandbox:latest
+    command: ["echo", "Sandbox image ready"]
+    restart: "no"
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-harness}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-harness}
+      - POSTGRES_DB=${POSTGRES_DB:-harness}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-harness} -d ${POSTGRES_DB:-harness}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Internal FastAPI control plane (not exposed publicly; fronted by Nginx)
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    expose:
+      - "8000"
+    env_file:
+      - .env
+    environment:
+      - MAX_CONCURRENT_AGENTS=${MAX_CONCURRENT_AGENTS:-5}
+      - SANDBOX_DRIVER=${SANDBOX_DRIVER:-docker}
+      - SANDBOX_IMAGE=coding-harness-sandbox:latest
+      - LLM_PROVIDER=${LLM_PROVIDER:-gemini}
+      - EXECUTION_MODE=worker
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-harness}
+      - REDIS_URL=redis://redis:6379/0
+      - CACHE_DIR=/data/cache
+      - WORKSPACE_ROOT=${HOST_WORKSPACE_ROOT:-/home/ubuntu/CloudNativeAIHarness/.harness_workspaces}
+      - DB_PATH=/data/harness.db
+      - SAMPLE_REPO_PATH=/app/sample_repo
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - harness_data:/data
+      - ${HOST_WORKSPACE_ROOT:-/home/ubuntu/CloudNativeAIHarness/.harness_workspaces}:${HOST_WORKSPACE_ROOT:-/home/ubuntu/CloudNativeAIHarness/.harness_workspaces}
+      - ./sample_repo:/app/sample_repo:ro
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Scalable stateless worker pool (2 replicas x 2 slots = 4 active + queued overflow)
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    logging: *default-logging
+    deploy:
+      replicas: 2
+    env_file:
+      - .env
+    environment:
+      - MAX_CONCURRENT_AGENTS=${MAX_CONCURRENT_AGENTS:-5}
+      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-2}
+      - SANDBOX_DRIVER=${SANDBOX_DRIVER:-docker}
+      - SANDBOX_IMAGE=coding-harness-sandbox:latest
+      - LLM_PROVIDER=${LLM_PROVIDER:-gemini}
+      - EXECUTION_MODE=worker
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-harness}
+      - REDIS_URL=redis://redis:6379/0
+      - CACHE_DIR=/data/cache
+      - WORKSPACE_ROOT=${HOST_WORKSPACE_ROOT:-/home/ubuntu/CloudNativeAIHarness/.harness_workspaces}
+      - DB_PATH=/data/harness.db
+      - SAMPLE_REPO_PATH=/app/sample_repo
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - harness_data:/data
+      - ${HOST_WORKSPACE_ROOT:-/home/ubuntu/CloudNativeAIHarness/.harness_workspaces}:${HOST_WORKSPACE_ROOT:-/home/ubuntu/CloudNativeAIHarness/.harness_workspaces}
+      - ./sample_repo:/app/sample_repo:ro
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Public edge: compiled React SPA + Nginx reverse proxy on port 80
+  nginx:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile.prod
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    depends_on:
+      - backend
+
+volumes:
+  harness_data:
+  postgres_data:

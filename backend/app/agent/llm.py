@@ -540,7 +540,7 @@ class LLMClient:
             url,
             body,
             headers=headers,
-            max_retries=2,
+            max_retries=3,
             timeout_s=45.0,
             max_wait_s=30.0,
             fast_fail_on_429=False,
