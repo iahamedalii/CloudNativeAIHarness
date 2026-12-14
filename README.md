@@ -2,15 +2,29 @@
 
 A distributed, multi-agent software engineering platform that executes autonomous coding tasks inside **air-gapped Docker sandboxes (`<1s` startup)** with **least-privilege RBAC tool enforcement**, **Planner Fan-Out parallelism**, **PostgreSQL + Redis distributed workers**, and a **real-time Server-Sent Events (SSE) control plane**.
 
+> **Live Demo Video:** [Watch the full AWS EC2 walkthrough (3x Planner Fan-Out, Auto-Detect Tests & Human Approval)](https://drive.google.com/file/d/18GJgLCMfK00jtvBCGp3sGAUTxZuy6DRz/view?usp=sharing)
+
 ---
 
-## Verified Local Benchmarks
+## Control Plane Preview
+
+| Light Editorial Workbench (Planner Fan-Out) | Dark Studio Mode (Execution Trace / Diff) |
+| :---: | :---: |
+| ![Light Control Plane](docs/screenshots/dashboard-light.png) | ![Dark Control Plane](docs/screenshots/dashboard-dark.png) |
+
+**Review Agent, RBAC Tool Audit & Gated Artifact Delivery:**
+
+![Review and Audit Panel](docs/screenshots/review-audit.png)
+
+---
+
+## Verified Benchmarks (Local WSL2 & AWS EC2 `m7i-flex.large`)
 
 | Metric | Observed Result | Engineering Mechanism |
 | --- | --- | --- |
-| **Sandbox Startup Time** | **0.35s – 0.66s** (`100% < 5s SLA`) | Prebuilt `coding-harness-sandbox:latest` image + bare-mirror Git cache |
+| **Sandbox Startup Time** | **0.28s – 0.66s** (`100% < 5s SLA`) | Prebuilt `coding-harness-sandbox:latest` image + bare-mirror Git cache |
 | **Repository Cache Hit Rate** | **100%** on warm runs | Local bare-mirror `--reference` cloning in `RepoCacheManager` |
-| **Parallel Fan-Out (2x)** | **~5.0s** for both subtasks combined | Redis job queue + 2 stateless worker replicas executing sibling containers |
+| **Parallel Fan-Out (2x–3x)** | **~5.0s** for parallel subtasks | Redis job queue + 2 stateless worker replicas executing sibling containers |
 | **Sandbox Isolation** | Zero network (`--network none`), non-root `uid=1000`, CPU/RAM/PID caps | Docker-out-of-Docker (DooD) hardened ephemeral containers |
 
 ---
@@ -49,6 +63,18 @@ Every agent run progresses through four specialized logical roles governed by a 
 - **Safe ZIP Upload & Artifact Delivery:** Validates uploaded `.zip` archives against path traversal (`../`), symlinks, and zip bombs (25 MB cap). Unlocks downloadable `implementation.patch`, `modified-project.zip`, and `execution-report.json` strictly after Human Approval.
 - **Distributed Lease & Crash Recovery:** Workers claim queued jobs via atomic PostgreSQL `UPDATE ... RETURNING *` leases with Redis heartbeats; expired leases are automatically requeued if a worker crashes mid-run.
 - **Live Editorial Workbench UI:** Light/Dark studio theme, connected horizontal 4-role stepper, vertical Execution Timeline, live streaming Terminal, unified Diff viewer, and Review & RBAC Audit tab.
+
+---
+
+## Live Demo & Benchmark Repositories
+
+Each public repository below contains intentionally seeded defects and zero runtime dependencies so it can be cloned and verified directly inside the air-gapped Docker sandboxes with **Test Command left blank (auto-detected)**:
+
+| Repository | Stack | Auto-Detected Test Command | Recommended Mode | What It Demonstrates |
+| --- | --- | --- | --- | --- |
+| [**`demo-order-service`**](https://github.com/iahamedalii/demo-order-service) | Python 3.11 (`pytest`) | `pytest -q` | **3x Planner Fan-Out** | 3-module microservice (`pricing.py`, `inventory.py`, `webhooks.py`) split across parallel workers & merged |
+| [**`demo-node-toolkit`**](https://github.com/iahamedalii/demo-node-toolkit) | Node.js 20 (`node --test`) | `npm test` | **2x Planner Fan-Out** | Zero-dependency JavaScript execution & multi-language auto-detection |
+| [**`demo-fintech-ledger`**](https://github.com/iahamedalii/demo-fintech-ledger) | Polyglot Python 3.11 + Node.js 20 | `pytest -q && npm test` | **3x Planner Fan-Out** | End-to-end double-entry ledger, bank reconciliation & Node CSV exporter verified in one chained run |
 
 ---
 
@@ -107,7 +133,7 @@ For full step-by-step AWS EC2 deployment instructions (Ubuntu 24.04 on a single 
 ├── nginx/                  # Production reverse proxy config (unbuffered SSE)
 ├── sandbox/                # Prebuilt Python 3.11 + Node 20 non-root sandbox image
 ├── deploy/                 # Ubuntu 24.04 EC2 bootstrap script
-├── docs/                   # AWS EC2 deployment runbook
+├── docs/                   # AWS EC2 deployment runbook & UI screenshots
 ├── docker-compose.yml      # Local development stack
 └── docker-compose.prod.yml # Production single-port Nginx stack
 ```
