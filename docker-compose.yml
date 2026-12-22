@@ -37,8 +37,10 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
-      - "8000:8000"
+      - "${HARNESS_BACKEND_PORT:-8090}:8000"
     env_file:
       - .env
     environment:
@@ -53,6 +55,7 @@ services:
       - WORKSPACE_ROOT=${HOST_WORKSPACE_ROOT:-/home/iahamedali/projects/CloudNativeAIHarness/.harness_workspaces}
       - DB_PATH=/data/harness.db
       - SAMPLE_REPO_PATH=/app/sample_repo
+      - CORS_ORIGINS=http://localhost:5173,http://localhost:5175,http://localhost:3000
     volumes:
       # Mount Docker socket + 1:1 host workspace path for sibling sandbox containers
       - /var/run/docker.sock:/var/run/docker.sock
@@ -74,6 +77,8 @@ services:
       dockerfile: Dockerfile
     command: ["python", "-m", "app.worker"]
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     deploy:
       replicas: 2
     env_file:
@@ -110,9 +115,9 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "5173:5173"
+      - "5175:5173"
     environment:
-      - VITE_API_BASE=${VITE_API_BASE:-http://localhost:8000}
+      - VITE_API_BASE=${VITE_API_BASE:-http://localhost:8090}
     depends_on:
       - backend
 

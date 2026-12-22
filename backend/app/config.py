@@ -54,6 +54,9 @@ class Settings:
     worker_concurrency: int = 3
     lease_ttl_seconds: int = 45
     heartbeat_interval_seconds: int = 10
+    # Local Ollama provider settings (zero-cost local inference)
+    ollama_base_url: str = "http://host.docker.internal:11434/v1"
+    ollama_model: str = "qwen3:8b"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -99,6 +102,8 @@ class Settings:
             worker_concurrency=max(1, int(os.getenv("WORKER_CONCURRENCY", str(min(max_agents, 3))))),
             lease_ttl_seconds=max(15, int(os.getenv("LEASE_TTL_SECONDS", "45"))),
             heartbeat_interval_seconds=max(3, int(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "10"))),
+            ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1").strip(),
+            ollama_model=os.getenv("OLLAMA_MODEL", "qwen3:8b").strip(),
         )
 
 

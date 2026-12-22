@@ -1,4 +1,4 @@
-"""End-to-end Phase 1 + Phase 2 + Phase 3 tests: 4 roles, RBAC, Artifacts, Safe ZIP, Worker Leases & Crash Recovery."""
+"""End-to-end Phase 1 + Phase 2 + Phase 3 + Ollama tests: 4 roles, RBAC, Artifacts, Safe ZIP, Worker Leases & Crash Recovery."""
 
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ import zipfile
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
+from app.agent.llm import LLMClient
 from app.agent.tools import ToolRegistry
 from app.config import Settings
 from app.db import Database
@@ -216,7 +218,6 @@ class TestCodingHarnessPhase3(unittest.TestCase):
 
         asyncio.run(_run())
 
-
     def test_planner_fanout_parallel_subtasks_merge_and_approval(self) -> None:
         async def _run() -> None:
             db = Database(self.cfg.db_path)
@@ -257,6 +258,44 @@ class TestCodingHarnessPhase3(unittest.TestCase):
                 assert child is not None
                 self.assertEqual(child.parent_run_id, done_parent.id)
                 self.assertEqual(child.status, RunStatus.COMPLETED)
+
+        asyncio.run(_run())
+
+    def test_ollama_provider_dispatch_and_think_tag_stripping(self) -> None:
+        async def _run() -> None:
+            ollama_cfg = replace(
+                self.cfg,
+                llm_provider="ollama",
+                ollama_base_url="http://host.docker.internal:11434",
+                ollama_model="qwen3:8b",
+            )
+            client = LLMClient(ollama_cfg)
+            mock_resp = {
+                "message": {
+                    "content": (
+                        "<think>Checking the formula bug in calculator.py...</think>\n"
+                        '{"reasoning": "Fixed bug", "plan": ["Update"], '
+                        '"edits": [{"path": "src/a.py", "content": "x = 1\\n"}], '
+                        '"summary": "Fixed src/a.py"}'
+                    )
+                }
+            }
+            with patch.object(LLMClient, "_post_with_retry", new=AsyncMock(return_value=mock_resp)) as mocked:
+                proposal = await client.propose_patch(
+                    task_prompt="Fix a.py",
+                    file_tree=["src/a.py"],
+                    file_contents={"src/a.py": "x = 0\n"},
+                    test_output="AssertionError",
+                    iteration=1,
+                )
+                self.assertEqual(proposal.summary, "Fixed src/a.py")
+                self.assertEqual(proposal.edits, [{"path": "src/a.py", "content": "x = 1\n"}])
+                called_url = mocked.call_args.args[0]
+                called_body = mocked.call_args.args[1]
+                self.assertEqual(called_url, "http://host.docker.internal:11434/api/chat")
+                self.assertEqual(called_body["model"], "qwen3:8b")
+                self.assertIs(called_body["think"], False)
+                self.assertEqual(called_body["format"], "json")
 
         asyncio.run(_run())
 

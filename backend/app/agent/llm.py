@@ -1,4 +1,4 @@
-"""Multi-provider LLM client (Groq, Gemini, OpenAI, Anthropic, and deterministic Demo mode)."""
+"""Multi-provider LLM client (Groq, Gemini, OpenAI, Anthropic, Ollama, and deterministic Demo mode)."""
 
 from __future__ import annotations
 
@@ -375,6 +375,8 @@ class LLMClient:
             return await self._call_gemini(system_prompt, user_msg, response_schema=gemini_schema)
         if provider == "anthropic" and self.cfg.anthropic_api_key:
             return await self._call_anthropic(system_prompt, user_msg)
+        if provider == "ollama":
+            return await self._call_ollama(system_prompt, user_msg)
         return None
 
     @staticmethod
@@ -453,7 +455,8 @@ class LLMClient:
 
     @staticmethod
     def _clean_json(raw_text: str) -> dict[str, Any]:
-        cleaned = raw_text.strip()
+        # Strip reasoning/thinking blocks emitted by local models like Qwen3 or DeepSeek-R1
+        cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
         fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
         if fence_match:
             cleaned = fence_match.group(1)
@@ -493,7 +496,14 @@ class LLMClient:
         )
 
     async def _call_openai_compat(
-        self, url: str, api_key: str, model: str, system_prompt: str, user_msg: str
+        self,
+        url: str,
+        api_key: str,
+        model: str,
+        system_prompt: str,
+        user_msg: str,
+        timeout_s: float = 45.0,
+        max_retries: int = 4,
     ) -> str:
         headers = {"Authorization": f"Bearer {api_key}"}
         body = {
@@ -505,8 +515,49 @@ class LLMClient:
                 {"role": "user", "content": user_msg},
             ],
         }
-        payload = await self._post_with_retry(url, body, headers=headers)
+        payload = await self._post_with_retry(
+            url, body, headers=headers, max_retries=max_retries, timeout_s=timeout_s
+        )
         return payload["choices"][0]["message"]["content"]
+
+    async def _call_ollama(self, system_prompt: str, user_msg: str) -> str:
+        """Call a local Ollama server via native /api/chat with thinking disabled for 5x-8x faster JSON output."""
+        base = (self.cfg.ollama_base_url or "http://host.docker.internal:11434").rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        url = f"{base}/api/chat"
+        model = self.cfg.ollama_model or "qwen3:8b"
+        effective_system = (
+            f"{system_prompt}\n/no_think" if "qwen3" in model.lower() else system_prompt
+        )
+        body: dict[str, Any] = {
+            "model": model,
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "options": {
+                "temperature": 0.1,
+                "num_ctx": 8192,
+            },
+            "messages": [
+                {"role": "system", "content": effective_system},
+                {"role": "user", "content": user_msg},
+            ],
+        }
+        try:
+            payload = await self._post_with_retry(
+                url,
+                body,
+                headers={"Content-Type": "application/json"},
+                max_retries=1,
+                timeout_s=180.0,
+            )
+            return payload["message"]["content"]
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"Ollama request failed ({url}, model={model}): {exc}. "
+                "Verify Ollama is running locally (OLLAMA_HOST=0.0.0.0) and the model is pulled."
+            ) from exc
 
     async def _call_gemini(
         self,
@@ -784,9 +835,9 @@ class LLMClient:
         return AgentProposal(
             reasoning=(
                 f"Demo mode (iteration {iteration}) could not match a built-in sample task pattern. "
-                "Configure LLM_PROVIDER=groq, gemini, openai, or anthropic in .env to run arbitrary tasks."
+                "Configure LLM_PROVIDER=gemini, groq, openai, anthropic, or ollama in .env to run arbitrary tasks."
             ),
-            plan=["Configure a real LLM provider API key in .env for arbitrary repositories."],
+            plan=["Configure a real LLM provider (or local Ollama) in .env for arbitrary repositories."],
             edits=[],
             summary="No edits applied in demo mode for unrecognized task.",
         )
